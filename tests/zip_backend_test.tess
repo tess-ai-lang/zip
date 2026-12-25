@@ -1,0 +1,382 @@
+// Tess.Zip 封装层 + 平台后端实测（仓库根目录运行：tessc test tests/zip_backend_test.tess）
+// 直接导入封装层源码（沿用默认 win.tess 后端）与纯逻辑层，验证真实文件系统行为：
+// 文件读写、目录打包/解压、条目查询/提取、缓冲区句柄生命周期、原始 DEFLATE/CRC-32、
+// 错误类别，以及路径穿越拒绝与符号链接忽略。测试产物位于 gitignored 的 output/ 目录。
+
+import "../src/zip/zip.tess" as zip;
+import "../src/zip/archive.tess" as archive;
+import "../src/zip/format.tess" as fmt;
+import "../src/zip/fileio.tess" as fileio;
+import "../src/zip/api.tess" as api;
+
+const WORK: String = "output/zip_backend_test_work";
+
+fn text_bytes(text: String) -> [UInt8] {
+    return zip::string_to_bytes(text);
+}
+
+fn expect_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return [];
+}
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return 0;
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return false;
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return;
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return "";
+}
+
+fn err_int(r: Result<Int, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn err_unit(r: Result<Unit, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn err_bytes(r: Result<[UInt8], Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn err_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn expect_names(r: Result<[String], Error>, ctx: String) -> [String] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    let empty: [String] = [];
+    return empty;
+}
+
+fn repeat_text(unit: String, count: Int) -> String {
+    var out = "";
+    var i = 0;
+    while (i < count) {
+        out = out + unit;
+        i += 1;
+    }
+    return out;
+}
+
+fn write_fixture(file_path: String, content: String) -> Unit {
+    expect_unit(fileio::write_file_with_parents(file_path, text_bytes(content)), file_path);
+    return;
+}
+
+fn find_bytes(haystack: [UInt8], needle: [UInt8], start: Int) -> Int {
+    let n = haystack.len();
+    let m = needle.len();
+    var i = start;
+    while (i + m <= n) {
+        var matched = true;
+        var k = 0;
+        while (k < m) {
+            if ((haystack[i + k] as Int) != (needle[k] as Int)) {
+                matched = false;
+                break;
+            }
+            k += 1;
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn replace_all_bytes(source: [UInt8], from: [UInt8], to: [UInt8]) -> [UInt8] {
+    var out = source;
+    var at = find_bytes(out, from, 0);
+    while (at >= 0) {
+        var k = 0;
+        while (k < to.len()) {
+            out[at + k] = to[k];
+            k += 1;
+        }
+        at = find_bytes(out, from, at + to.len());
+    }
+    return out;
+}
+
+test "file io roundtrip" {
+    let dir = WORK + "/io";
+    expect_unit(fileio::ensure_dir(dir), "ensure dir");
+    let file = dir + "/data.bin";
+    let payload: [UInt8] = [0, 1, 2, 255, 65, 0, 10];
+    expect_unit(fileio::write_file_bytes(file, payload), "write bytes");
+    assert(fileio::path_exists(file), "file exists");
+    assert(!fileio::path_is_dir(file), "file is not dir");
+    assert(fileio::path_is_dir(dir), "dir is dir");
+    let read_back = expect_bytes(fileio::read_file_bytes(file), "read bytes");
+    assert(zip::bytes_equal(read_back, payload), "binary bytes preserved");
+    let names = expect_names(fileio::list_dir_names(dir), "list dir");
+    assert(names.len() >= 1, "dir lists files");
+    fileio::remove_file(file);
+    assert(!fileio::path_exists(file), "file removed");
+    let empty_msg = err_bytes(fileio::read_file_bytes(""), "empty read");
+    assert(zip::is_invalid_argument(empty_msg), "empty path invalid argument");
+    let missing_msg = err_bytes(fileio::read_file_bytes(dir + "/nope.bin"), "missing read");
+    assert(zip::is_io_error(missing_msg), "missing read is io error");
+}
+
+test "compress and extract directory roundtrip" {
+    let base = WORK + "/dirzip";
+    let src = base + "/src";
+    let big_text = repeat_text("compressible zip payload segment ", 80);
+    write_fixture(src + "/a.txt", "hello world");
+    write_fixture(src + "/big.txt", big_text);
+    let binary: [UInt8] = [0, 1, 2, 255, 0, 65];
+    expect_unit(fileio::write_file_with_parents(src + "/sub/b.bin", binary), "write binary");
+    write_fixture(src + "/sub/deep/c.txt", "");
+    expect_unit(fileio::ensure_dir(src + "/emptydir"), "ensure empty dir");
+    let zip_path = base + "/archive.zip";
+    let count = expect_int(api::compress_directory(src, zip_path, true), "compress directory");
+    assert(count == 4, "four files compressed");
+    assert(expect_int(api::entry_count(zip_path), "entry count") == 7, "four files plus three dirs");
+    assert(expect_bool(api::entry_exists(zip_path, "a.txt"), "exists a"), "a exists");
+    assert(expect_bool(api::entry_exists(zip_path, "sub/deep/c.txt"), "exists nested"), "nested exists");
+    assert(!expect_bool(api::entry_exists(zip_path, "missing.txt"), "missing absent"), "missing absent");
+    assert(expect_int(api::entry_size(zip_path, "big.txt"), "size big") == big_text.len(), "big size");
+    let comp_size = expect_int(api::entry_compressed_size(zip_path, "big.txt"), "compressed size big");
+    assert(comp_size < big_text.len(), "big compressed smaller");
+    assert(expect_int(api::entry_method(zip_path, "big.txt"), "method big") == zip::METHOD_DEFLATE, "big deflated");
+    let json_text = expect_text(api::list_entries(zip_path), "list entries");
+    assert(json_text.contains("\"name\":\"big.txt\""), "json contains big.txt");
+    assert(json_text.contains("\"is_dir\":true"), "json marks dirs");
+    assert(json_text.starts_with("["), "json array start");
+    assert(json_text.ends_with("]"), "json array end");
+    let target = base + "/out";
+    let extracted = expect_int(api::extract_archive(zip_path, target), "extract archive");
+    assert(extracted == 4, "four files extracted");
+    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(target + "/a.txt"), "read a"), text_bytes("hello world")), "a content");
+    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(target + "/big.txt"), "read big"), text_bytes(big_text)), "big content");
+    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(target + "/sub/b.bin"), "read binary"), binary), "binary content");
+    assert(expect_bytes(fileio::read_file_bytes(target + "/sub/deep/c.txt"), "read empty").len() == 0, "empty file content");
+    assert(fileio::path_is_dir(target + "/emptydir"), "empty dir preserved");
+    let single = base + "/single/nested/entry.bin";
+    let extracted_size = expect_int(api::extract_entry(zip_path, "sub/b.bin", single), "extract entry");
+    assert(extracted_size == 6, "extracted entry size");
+    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(single), "read single"), binary), "single content");
+    let missing_entry = err_int(api::extract_entry(zip_path, "no-such.txt", single), "extract missing");
+    assert(zip::is_not_found(missing_entry), "missing entry not found");
+    let dir_entry = err_int(api::extract_entry(zip_path, "sub", single), "extract dir entry");
+    assert(zip::is_invalid_argument(dir_entry), "directory entry refused");
+}
+
+test "add file bytes and append" {
+    let base = WORK + "/append";
+    let source_file = base + "/source.txt";
+    write_fixture(source_file, "source file content");
+    let zip1 = base + "/one.zip";
+    expect_unit(api::create_archive(zip1), "create archive");
+    assert(expect_int(api::entry_count(zip1), "empty count") == 0, "empty archive");
+    expect_unit(api::add_bytes(zip1, "note.txt", text_bytes("some note text"), true), "add bytes");
+    assert(expect_int(api::entry_count(zip1), "count after add bytes") == 1, "one entry");
+    let note_dest = base + "/note_out.txt";
+    assert(expect_int(api::extract_entry(zip1, "note.txt", note_dest), "extract note") == 14, "note size");
+    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(note_dest), "read note"), text_bytes("some note text")), "note content");
+    let dup_msg = err_unit(api::add_bytes(zip1, "note.txt", text_bytes("again"), false), "duplicate add");
+    assert(zip::is_invalid_argument(dup_msg), "duplicate entry refused");
+    let unsafe_msg = err_unit(api::add_bytes(zip1, "../escape.txt", text_bytes("x"), false), "unsafe add");
+    assert(zip::is_unsafe_path(unsafe_msg), "unsafe entry refused");
+    let zip2 = base + "/two.zip";
+    expect_unit(api::add_file(zip2, "", source_file, true), "add file default name");
+    assert(expect_bool(api::entry_exists(zip2, "source.txt"), "basename entry"), "default basename used");
+    let zip3 = base + "/three.zip";
+    expect_unit(api::compress_file(source_file, zip3, "custom/name.txt", false), "compress file");
+    assert(expect_bool(api::entry_exists(zip3, "custom/name.txt"), "custom name"), "custom entry name");
+    assert(expect_int(api::entry_method(zip3, "custom/name.txt"), "method store") == 0, "compress=false stores");
+    let zip4 = base + "/four.zip";
+    let sub_dir = base + "/subsrc";
+    write_fixture(sub_dir + "/x.txt", "x");
+    write_fixture(sub_dir + "/inner/y.txt", "yy");
+    let added = expect_int(api::add_directory(zip4, sub_dir, "prefix", true), "add directory");
+    assert(added == 2, "two files added via prefix");
+    assert(expect_bool(api::entry_exists(zip4, "prefix/x.txt"), "prefixed file"), "prefixed file exists");
+    assert(expect_bool(api::entry_exists(zip4, "prefix/inner/y.txt"), "prefixed nested"), "prefixed nested exists");
+    let missing_src = err_unit(api::add_file(zip4, "z.txt", base + "/nope.txt", true), "missing source");
+    assert(zip::is_not_found(missing_src), "missing source not found");
+    let missing_dir = err_int(api::add_directory(zip4, base + "/nodir", "", true), "missing dir");
+    assert(zip::is_not_found(missing_dir), "missing source dir not found");
+    let not_dir = err_int(api::compress_directory(source_file, base + "/bad.zip", true), "source not dir");
+    assert(zip::is_invalid_argument(not_dir), "file as source dir rejected");
+    let junk = base + "/junk.zip";
+    write_fixture(junk, "this is not a zip archive at all, not even close");
+    let junk_msg = err_int(api::entry_count(junk), "junk archive");
+    assert(zip::is_invalid_archive(junk_msg), "junk is invalid archive");
+    let missing_archive = err_int(api::entry_count(base + "/nope.zip"), "missing archive");
+    assert(zip::is_io_error(missing_archive), "missing archive io error");
+}
+
+test "buffer handles and raw algorithms" {
+    let base = WORK + "/raw";
+    let text = repeat_text("raw deflate deflate deflate ", 30);
+    let data = text_bytes(text);
+    let handle_id = expect_int(api::deflate_bytes(data, 6), "deflate bytes");
+    let clen = expect_int(api::buffer_len(handle_id), "buffer len");
+    assert(clen < data.len(), "deflate compresses");
+    let compressed = api::buffer_bytes(handle_id);
+    assert(compressed.len() == clen, "buffer bytes length");
+    let inflate_handle = expect_int(api::inflate_bytes(compressed), "inflate bytes");
+    assert(expect_int(api::buffer_len(inflate_handle), "inflated len") == data.len(), "inflated length");
+    assert(zip::bytes_equal(api::buffer_bytes(inflate_handle), data), "inflated content");
+    let out_file = base + "/nested/buffer.bin";
+    assert(expect_int(api::buffer_write_file(inflate_handle, out_file), "buffer write file") == data.len(), "buffer write size");
+    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(out_file), "read buffer file"), data), "buffer file content");
+    api::buffer_close(handle_id);
+    let closed_msg = err_int(api::buffer_len(handle_id), "closed len");
+    assert(zip::is_closed(closed_msg), "closed handle rejected");
+    api::buffer_close(handle_id);
+    assert(api::buffer_bytes(handle_id).len() == 0, "closed buffer returns empty");
+    api::buffer_close(0);
+    let zero_msg = err_int(api::buffer_len(0), "zero handle");
+    assert(zip::is_closed(zero_msg), "zero handle closed");
+    api::buffer_close(inflate_handle);
+    let bad_level = err_int(api::deflate_bytes(data, 10), "level high");
+    assert(zip::is_invalid_argument(bad_level), "level 10 rejected");
+    let bad_level2 = err_int(api::deflate_bytes(data, -1), "level low");
+    assert(zip::is_invalid_argument(bad_level2), "level -1 rejected");
+    let stored_handle = expect_int(api::deflate_bytes(data, 0), "deflate level 0");
+    assert(expect_int(api::buffer_len(stored_handle), "stored len") == data.len() + 5, "level 0 stored overhead");
+    api::buffer_close(stored_handle);
+    let bad_inflate: [UInt8] = [7, 7, 7];
+    let bad_msg = err_int(api::inflate_bytes(bad_inflate), "bad inflate");
+    assert(zip::is_corrupt_data(bad_msg), "bad deflate is corrupt data");
+    assert(api::crc32_value(text_bytes("123456789")) == 0xCBF43926, "crc32 export value");
+    let archive_file = base + "/entry.zip";
+    let empty: [UInt8] = [];
+    let arch = expect_bytes(archive::add_entry(empty, "payload.bin", data, true, 6, false, false), "build archive");
+    expect_unit(fileio::write_file_with_parents(archive_file, arch), "write archive");
+    let read_handle = expect_int(api::read_entry(archive_file, "payload.bin"), "read entry to buffer");
+    assert(expect_int(api::buffer_len(read_handle), "read handle len") == data.len(), "read handle length");
+    assert(zip::bytes_equal(api::buffer_bytes(read_handle), data), "read handle content");
+    api::buffer_close(read_handle);
+}
+
+test "unsafe archive entries and symlink handling" {
+    let base = WORK + "/safe";
+    let empty: [UInt8] = [];
+    let safe_name = "safe/file.txt";
+    let evil_name = "../escape.txt";
+    let content = text_bytes("safe content");
+    let arch = expect_bytes(archive::add_entry(empty, safe_name, content, false, 6, false, false), "build safe archive");
+    let patched = replace_all_bytes(arch, text_bytes(safe_name), text_bytes(evil_name));
+    assert(zip::bytes_equal(patched, arch) == false, "patched archive differs");
+    let evil_zip = base + "/evil.zip";
+    expect_unit(fileio::write_file_with_parents(evil_zip, patched), "write evil archive");
+    let target = base + "/evil_out";
+    let unsafe_msg = err_int(api::extract_archive(evil_zip, target), "extract traversal archive");
+    assert(zip::is_unsafe_path(unsafe_msg), "path traversal rejected");
+    assert(!fileio::path_exists(WORK + "/escape.txt"), "no escaped file written");
+    let link_arch = expect_bytes(archive::add_entry(empty, "link.txt", content, false, 6, false, false), "build symlink archive");
+    var sym = link_arch;
+    let central = find_bytes(sym, [0x50 as UInt8, 0x4B as UInt8, 0x01 as UInt8, 0x02 as UInt8], 0);
+    assert(central >= 0, "central signature found");
+    sym[central + 4] = 0x14;
+    sym[central + 5] = 0x03;
+    sym[central + 38] = 0x00;
+    sym[central + 39] = 0x00;
+    sym[central + 40] = 0xFF;
+    sym[central + 41] = 0xA1;
+    let link_zip = base + "/link.zip";
+    expect_unit(fileio::write_file_with_parents(link_zip, sym), "write symlink archive");
+    let link_out = base + "/link_out";
+    let extracted = expect_int(api::extract_archive(link_zip, link_out), "extract symlink archive");
+    assert(extracted == 0, "symlink entry ignored");
+    assert(!fileio::path_exists(link_out + "/link.txt"), "symlink target not created");
+    let read_link = err_int(api::read_entry(link_zip, "link.txt"), "read symlink entry");
+    assert(zip::is_unsafe_path(read_link), "symlink entry read refused");
+    let fmt_sig: Int = zip::SIGNATURE_CENTRAL;
+    assert(fmt_sig == 0x02014B50, "central signature constant");
+    let dummy = fmt::find_eocd(arch);
+    assert(dummy >= 0, "eocd found in built archive");
+}

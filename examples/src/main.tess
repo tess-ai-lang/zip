@@ -1,0 +1,318 @@
+// Tess.Zip ZIP 压缩/解压插件示例（独立 L2 插件宿主，单入口 + 子命令）
+// 运行（在 examples 目录下，需先生成 libs/tess.zip.0.1.0.tlb）：
+//   tessc run src/main.tess -- info
+//   tessc run src/main.tess -- list <archive.zip>
+//   tessc run src/main.tess -- pack <dir> <archive.zip> [store]
+//   tessc run src/main.tess -- unpack <archive.zip> <dir>
+//   tessc run src/main.tess -- add <archive.zip> <entry> <file>
+//   tessc run src/main.tess -- extract <archive.zip> <entry> <dest>
+//   tessc run src/main.tess -- read <archive.zip> <entry> <dest>
+//   tessc run src/main.tess -- deflate <file> <out>
+//   tessc run src/main.tess -- inflate <file> <out>
+//   tessc run src/main.tess -- crc32 <text>
+//   tessc run src/main.tess -- demo
+
+import std::cli;
+import std::fs;
+import std::string;
+import plugin::tess_zip;
+
+fn print_usage() -> Unit {
+    eprintln("usage: tess_zip_examples <command> [args]");
+    eprintln("  info                            Print package metadata");
+    eprintln("  list <archive.zip>              Print entry list as JSON");
+    eprintln("  pack <dir> <archive.zip> [store] Compress a directory into a zip archive");
+    eprintln("  unpack <archive.zip> <dir>      Extract an archive into a directory");
+    eprintln("  add <archive.zip> <entry> <file> Add a file entry to an archive");
+    eprintln("  extract <archive.zip> <entry> <dest> Extract one entry to a file");
+    eprintln("  read <archive.zip> <entry> <dest>    Read one entry via a buffer handle");
+    eprintln("  deflate <file> <out>            Raw DEFLATE compress a file");
+    eprintln("  inflate <file> <out>            Raw INFLATE a file");
+    eprintln("  crc32 <text>                    Print CRC-32 of text");
+    eprintln("  demo                            Run all self-checks");
+    return;
+}
+
+fn text_bytes(text: String) -> [UInt8] {
+    var out: [UInt8] = [];
+    var i = 0;
+    while (i < text.len()) {
+        out.push(string::byte_at(text, i) as UInt8);
+        i += 1;
+    }
+    return out;
+}
+
+fn bytes_to_text(bytes: [UInt8]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < bytes.len()) {
+        out = out + format("{}", (bytes[i] as Int) as Char);
+        i += 1;
+    }
+    return out;
+}
+
+fn read_host_file(file_path: String) -> Result<[UInt8], Error> {
+    let text = fs::read_text(file_path)?;
+    return ok(text_bytes(text));
+}
+
+fn repeat_text(unit: String, count: Int) -> String {
+    var out = "";
+    var i = 0;
+    while (i < count) {
+        out = out + unit;
+        i += 1;
+    }
+    return out;
+}
+
+fn require_args(args: [String], count: Int, usage: String) -> Result<Unit, Error> {
+    if (args.len() < count) {
+        return err(Error::new(format("usage: {}", usage)));
+    }
+    return ok(());
+}
+
+fn cmd_info() -> Result<Unit, Error> {
+    let name = tess_zip::package_name()?;
+    let version = tess_zip::package_version()?;
+    let platform = tess_zip::package_platform()?;
+    print(format("package : {} {}\n", name, version));
+    print(format("platform: {}\n", platform));
+    return ok(());
+}
+
+fn cmd_list(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 3, "list <archive.zip>")?;
+    let archive = args[2];
+    let listing = tess_zip::zip_list_entries(&archive)?;
+    print(format("{}\n", listing));
+    return ok(());
+}
+
+fn cmd_pack(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 4, "pack <dir> <archive.zip> [store]")?;
+    let source_dir = args[2];
+    let archive = args[3];
+    var compress = true;
+    if (args.len() >= 5) {
+        if (args[4] == "store") {
+            compress = false;
+        }
+    }
+    let count = tess_zip::zip_compress_directory(&source_dir, &archive, compress)?;
+    print(format("packed entries: {}\n", count));
+    return ok(());
+}
+
+fn cmd_unpack(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 4, "unpack <archive.zip> <dir>")?;
+    let archive = args[2];
+    let target_dir = args[3];
+    let count = tess_zip::zip_extract_archive(&archive, &target_dir)?;
+    print(format("extracted files: {}\n", count));
+    return ok(());
+}
+
+fn cmd_add(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 5, "add <archive.zip> <entry> <file>")?;
+    let archive = args[2];
+    let entry = args[3];
+    let file_path = args[4];
+    tess_zip::zip_add_file(&archive, &entry, &file_path, true)?;
+    print(format("added: {}\n", entry));
+    return ok(());
+}
+
+fn cmd_extract(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 5, "extract <archive.zip> <entry> <dest>")?;
+    let archive = args[2];
+    let entry = args[3];
+    let dest = args[4];
+    let size = tess_zip::zip_extract_entry(&archive, &entry, &dest)?;
+    print(format("extracted bytes: {}\n", size));
+    return ok(());
+}
+
+fn cmd_read(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 5, "read <archive.zip> <entry> <dest>")?;
+    let archive = args[2];
+    let entry = args[3];
+    let dest = args[4];
+    let handle_id = tess_zip::zip_read_entry(&archive, &entry)?;
+    let length = tess_zip::zip_buffer_len(handle_id)?;
+    let written = tess_zip::zip_buffer_write_file(handle_id, &dest)?;
+    tess_zip::zip_buffer_close(handle_id)?;
+    print(format("read entry bytes: {} (written {})\n", length, written));
+    return ok(());
+}
+
+fn cmd_deflate(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 4, "deflate <file> <out>")?;
+    let source = args[2];
+    let dest = args[3];
+    let data = read_host_file(source)?;
+    let handle_id = tess_zip::zip_deflate_bytes(&data, 6)?;
+    let compressed = tess_zip::zip_buffer_bytes(handle_id)?;
+    tess_zip::zip_buffer_close(handle_id)?;
+    fs::write_bytes(dest, compressed)?;
+    print(format("deflate: {} -> {}\n", data.len(), compressed.len()));
+    return ok(());
+}
+
+fn cmd_inflate(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 4, "inflate <file> <out>")?;
+    let source = args[2];
+    let dest = args[3];
+    let data = read_host_file(source)?;
+    let handle_id = tess_zip::zip_inflate_bytes(&data)?;
+    let restored = tess_zip::zip_buffer_bytes(handle_id)?;
+    tess_zip::zip_buffer_close(handle_id)?;
+    fs::write_bytes(dest, restored)?;
+    print(format("inflate: {} -> {}\n", data.len(), restored.len()));
+    return ok(());
+}
+
+fn cmd_crc32(args: [String]) -> Result<Unit, Error> {
+    require_args(args, 3, "crc32 <text>")?;
+    let text = args[2];
+    let data = text_bytes(text);
+    let value = tess_zip::zip_crc32(&data)?;
+    print(format("crc32: {}\n", value));
+    return ok(());
+}
+
+fn cmd_demo() -> Result<Unit, Error> {
+    cmd_info()?;
+    let temp_zip = "tess_zip_examples_tmp.zip";
+    if (fs::exists(temp_zip)) {
+        fs::remove(temp_zip);
+    }
+    let n_hello = "docs/hello.txt";
+    let n_repeat = "docs/repeat.txt";
+    let hello_text = "hello from tess_zip example";
+    let repeated_text = repeat_text("zip demo payload ", 40);
+    let hello_bytes = text_bytes(hello_text);
+    let repeated_bytes = text_bytes(repeated_text);
+    tess_zip::zip_add_bytes(&temp_zip, &n_hello, &hello_bytes, true)?;
+    tess_zip::zip_add_bytes(&temp_zip, &n_repeat, &repeated_bytes, true)?;
+    let count = tess_zip::zip_entry_count(&temp_zip)?;
+    assert(count == 2, "demo entry count");
+    print(format("entries: {}\n", count));
+    let listing = tess_zip::zip_list_entries(&temp_zip)?;
+    assert(listing.contains("\"name\":\"docs/repeat.txt\""), "demo listing");
+    print(format("list: {}\n", listing));
+    let repeat_method = tess_zip::zip_entry_method(&temp_zip, &n_repeat)?;
+    assert(repeat_method == 8, "demo repeat method");
+    let repeat_size = tess_zip::zip_entry_size(&temp_zip, &n_repeat)?;
+    assert(repeat_size == repeated_text.len(), "demo repeat size");
+    let repeat_compressed = tess_zip::zip_entry_compressed_size(&temp_zip, &n_repeat)?;
+    assert(repeat_compressed < repeat_size, "demo repeat compressed");
+    print(format("repeat method={} size={} compressed={}\n", repeat_method, repeat_size, repeat_compressed));
+    let work_dir = "output/zip_examples_demo";
+    let src_dir = work_dir + "/src";
+    let extracted = tess_zip::zip_extract_archive(&temp_zip, &src_dir)?;
+    assert(extracted == 2, "demo extracted");
+    print(format("extract: {}\n", extracted));
+    let packed_zip = work_dir + "/roundtrip.zip";
+    let packed = tess_zip::zip_compress_directory(&src_dir, &packed_zip, true)?;
+    assert(packed == 2, "demo packed");
+    print(format("pack: {}\n", packed));
+    let out_dir = work_dir + "/out";
+    let unpacked = tess_zip::zip_extract_archive(&packed_zip, &out_dir)?;
+    assert(unpacked == 2, "demo unpacked");
+    print(format("unpack: {}\n", unpacked));
+    let read_handle = tess_zip::zip_read_entry(&packed_zip, &n_hello)?;
+    let read_bytes = tess_zip::zip_buffer_bytes(read_handle)?;
+    assert(read_bytes.len() == hello_bytes.len(), "demo read size");
+    let single_dest = work_dir + "/hello_copy.txt";
+    let written = tess_zip::zip_buffer_write_file(read_handle, &single_dest)?;
+    assert(written == hello_bytes.len(), "demo buffer write");
+    tess_zip::zip_buffer_close(read_handle)?;
+    let single_dest2 = out_dir + "/single_hello.txt";
+    let single_size = tess_zip::zip_extract_entry(&packed_zip, &n_hello, &single_dest2)?;
+    assert(single_size == hello_bytes.len(), "demo extract entry");
+    let read_file_text = bytes_to_text(read_host_file(single_dest2)?);
+    assert(read_file_text == hello_text, "demo extracted file content");
+    print(format("extract entry: {}\n", single_size));
+    let payload_text = repeat_text("raw deflate roundtrip ", 30);
+    let payload_bytes = text_bytes(payload_text);
+    let deflate_handle = tess_zip::zip_deflate_bytes(&payload_bytes, 6)?;
+    let deflate_len = tess_zip::zip_buffer_len(deflate_handle)?;
+    assert(deflate_len < payload_bytes.len(), "demo deflate shrinks");
+    let deflated = tess_zip::zip_buffer_bytes(deflate_handle)?;
+    tess_zip::zip_buffer_close(deflate_handle)?;
+    print(format("deflate: {} -> {}\n", payload_bytes.len(), deflate_len));
+    let inflate_handle = tess_zip::zip_inflate_bytes(&deflated)?;
+    let inflate_len = tess_zip::zip_buffer_len(inflate_handle)?;
+    assert(inflate_len == payload_bytes.len(), "demo inflate length");
+    let inflated = tess_zip::zip_buffer_bytes(inflate_handle)?;
+    tess_zip::zip_buffer_close(inflate_handle)?;
+    var same = inflated.len() == payload_bytes.len();
+    if (same) {
+        var i = 0;
+        while (i < payload_bytes.len()) {
+            if ((inflated[i] as Int) != (payload_bytes[i] as Int)) {
+                same = false;
+            }
+            i += 1;
+        }
+    }
+    assert(same, "demo inflate roundtrip");
+    print(format("inflate: {} -> {}\n", deflate_len, inflate_len));
+    let check_text = "123456789";
+    let check_bytes = text_bytes(check_text);
+    let crc = tess_zip::zip_crc32(&check_bytes)?;
+    assert(crc == 0xCBF43926, "demo crc32");
+    print(format("crc32: {}\n", crc));
+    fs::remove(temp_zip);
+    print("zip: ok\n");
+    print("demo: ok\n");
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        print_usage();
+        return err(Error::new("missing command"));
+    }
+    let command = args[1];
+    if (command == "info") {
+        return cmd_info();
+    }
+    if (command == "list") {
+        return cmd_list(args);
+    }
+    if (command == "pack") {
+        return cmd_pack(args);
+    }
+    if (command == "unpack") {
+        return cmd_unpack(args);
+    }
+    if (command == "add") {
+        return cmd_add(args);
+    }
+    if (command == "extract") {
+        return cmd_extract(args);
+    }
+    if (command == "read") {
+        return cmd_read(args);
+    }
+    if (command == "deflate") {
+        return cmd_deflate(args);
+    }
+    if (command == "inflate") {
+        return cmd_inflate(args);
+    }
+    if (command == "crc32") {
+        return cmd_crc32(args);
+    }
+    if (command == "demo") {
+        return cmd_demo();
+    }
+    print_usage();
+    return err(Error::new(format("unknown command: {}", command)));
+}

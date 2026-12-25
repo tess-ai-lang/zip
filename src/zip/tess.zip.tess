@@ -1,0 +1,275 @@
+// Tess.Zip L2 插件根模块（扁平导出层）
+//
+// 本文件与同目录的 zip.tess（纯逻辑：常量/错误/原生内存与字节工具/路径安全/JSON 转义）、
+// crc32.tess（CRC-32）、deflate.tess（DEFLATE 编码：LZ77 + 固定 Huffman + STORED 回退）、
+// inflate.tess（DEFLATE 解码：STORED / 固定 / 动态 Huffman）、format.tess（ZIP 容器
+// 解析与序列化，含 ZIP64）、archive.tess（归档级操作）、handle.tess（原生缓冲区句柄）、
+// fileio.tess（文件 IO 与目录遍历）、api.tess（高层 API）以及平台后端 win.tess / posix.tess
+// 共同构成 L2 插件源码：作为 [lib] root 与独立 .tlb 插件库（v0.6.7）的构建入口。
+// 平台后端：封装层默认 import "win.tess"；POSIX 构建时由 build.ps1 在暂存目录用
+// posix.tess 覆盖 win.tess 后编译，源码不维护重复后端副本。
+// 约定：
+// - 导出函数通过 api:: / zip:: 限定调用底层实现；
+// - 导出函数签名须满足 Tess L2 插件的 FFI 安全类型集；
+// - 导出层 &String / &[UInt8] 参数一律复制后再下传；
+// - 导出函数集合与 tess.toml 的 [lib.exports] 一一对应。
+
+import "zip.tess" as zip;
+import "api.tess" as api;
+
+// ---- 内部：参数复制 ----
+
+fn plugin_copy_text(text: &String) -> String {
+    return text.to_string();
+}
+
+fn plugin_copy_bytes(data: &[UInt8]) -> [UInt8] {
+    var out: [UInt8] = [];
+    for (b in data) {
+        out.push(b);
+    }
+    return out;
+}
+
+// ---- 导出：元数据 ----
+
+/// 组件包名称。
+pub fn package_name() -> String {
+    return "tess.zip";
+}
+
+/// 组件包版本（本文件内直接维护）。
+pub fn package_version() -> String {
+    return "0.1.0";
+}
+
+/// 组件包目标平台（本文件内直接维护；POSIX 构建时为 posix-x64）。
+pub fn package_platform() -> String {
+    return "win-x64";
+}
+
+// ---- 导出：错误判定 ----
+
+/// 错误消息是否属于指定类别（`{kind}: {detail}` 前缀匹配）。
+pub fn is_error_kind(message: &String, kind: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    let k = plugin_copy_text(kind);
+    return zip::is_error_kind(m, k);
+}
+
+/// 是否为参数非法。
+pub fn is_invalid_argument(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_invalid_argument(m);
+}
+
+/// 是否为归档结构非法。
+pub fn is_invalid_archive(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_invalid_archive(m);
+}
+
+/// 是否为不支持的压缩方法。
+pub fn is_unsupported_method(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_unsupported_method(m);
+}
+
+/// 是否为加密条目。
+pub fn is_encrypted_entry(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_encrypted_entry(m);
+}
+
+/// 是否为压缩数据损坏。
+pub fn is_corrupt_data(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_corrupt_data(m);
+}
+
+/// 是否为 CRC-32 校验失败。
+pub fn is_crc_mismatch(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_crc_mismatch(m);
+}
+
+/// 是否为文件系统/系统调用失败。
+pub fn is_io_error(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_io_error(m);
+}
+
+/// 是否为目标不存在。
+pub fn is_not_found(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_not_found(m);
+}
+
+/// 是否为句柄已关闭。
+pub fn is_closed(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_closed(m);
+}
+
+/// 是否为不安全路径（路径穿越、绝对路径等）。
+pub fn is_unsafe_path(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return zip::is_unsafe_path(m);
+}
+
+// ---- 导出：归档创建与压缩 ----
+
+/// 创建（覆盖）空 ZIP 归档。
+pub fn zip_create_archive(archive_path: &String) -> Result<Unit, Error> {
+    let path = plugin_copy_text(archive_path);
+    return api::create_archive(path);
+}
+
+/// 将单个文件压缩为独立归档（覆盖已存在归档）；entry_name 为空时使用源文件名。
+pub fn zip_compress_file(source_file: &String, archive_path: &String, entry_name: &String, compress: Bool) -> Result<Unit, Error> {
+    let src = plugin_copy_text(source_file);
+    let dst = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    return api::compress_file(src, dst, name, compress);
+}
+
+/// 向归档追加文件条目（归档不存在时自动创建）；entry_name 为空时使用源文件名。
+pub fn zip_add_file(archive_path: &String, entry_name: &String, file_path: &String, compress: Bool) -> Result<Unit, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    let src = plugin_copy_text(file_path);
+    return api::add_file(archive, name, src, compress);
+}
+
+/// 向归档追加内存字节条目（归档不存在时自动创建）。
+pub fn zip_add_bytes(archive_path: &String, entry_name: &String, data: &[UInt8], compress: Bool) -> Result<Unit, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    let content = plugin_copy_bytes(data);
+    return api::add_bytes(archive, name, content, compress);
+}
+
+/// 将目录递归追加到归档（归档不存在时自动创建）；prefix 为可选条目名前缀；返回新增文件数。
+pub fn zip_add_directory(archive_path: &String, source_dir: &String, prefix: &String, compress: Bool) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let src = plugin_copy_text(source_dir);
+    let pfx = plugin_copy_text(prefix);
+    return api::add_directory(archive, src, pfx, compress);
+}
+
+/// 将目录递归压缩为归档（覆盖已存在归档）；返回文件条目数。
+pub fn zip_compress_directory(source_dir: &String, archive_path: &String, compress: Bool) -> Result<Int, Error> {
+    let src = plugin_copy_text(source_dir);
+    let dst = plugin_copy_text(archive_path);
+    return api::compress_directory(src, dst, compress);
+}
+
+// ---- 导出：归档查看 ----
+
+/// 归档条目总数。
+pub fn zip_entry_count(archive_path: &String) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    return api::entry_count(archive);
+}
+
+/// 指定条目是否存在。
+pub fn zip_entry_exists(archive_path: &String, entry_name: &String) -> Result<Bool, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    return api::entry_exists(archive, name);
+}
+
+/// 条目解压后大小（字节）。
+pub fn zip_entry_size(archive_path: &String, entry_name: &String) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    return api::entry_size(archive, name);
+}
+
+/// 条目压缩后大小（字节）。
+pub fn zip_entry_compressed_size(archive_path: &String, entry_name: &String) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    return api::entry_compressed_size(archive, name);
+}
+
+/// 条目压缩方法（0=STORED，8=DEFLATE）。
+pub fn zip_entry_method(archive_path: &String, entry_name: &String) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    return api::entry_method(archive, name);
+}
+
+/// 条目清单 JSON 数组（name/method/size/compressed_size/crc32/is_dir）。
+pub fn zip_list_entries(archive_path: &String) -> Result<String, Error> {
+    let archive = plugin_copy_text(archive_path);
+    return api::list_entries(archive);
+}
+
+// ---- 导出：条目读取与解压 ----
+
+/// 读取条目内容到缓冲区句柄，返回句柄。
+pub fn zip_read_entry(archive_path: &String, entry_name: &String) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    return api::read_entry(archive, name);
+}
+
+/// 将指定条目解压到目标文件（自动创建父目录，覆盖已存在文件）；返回解压字节数。
+pub fn zip_extract_entry(archive_path: &String, entry_name: &String, dest_path: &String) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let name = plugin_copy_text(entry_name);
+    let dest = plugin_copy_text(dest_path);
+    return api::extract_entry(archive, name, dest);
+}
+
+/// 将整个归档解压到目标目录（覆盖已存在文件，忽略符号链接，拒绝不安全条目）；返回解压文件数。
+pub fn zip_extract_archive(archive_path: &String, target_dir: &String) -> Result<Int, Error> {
+    let archive = plugin_copy_text(archive_path);
+    let target = plugin_copy_text(target_dir);
+    return api::extract_archive(archive, target);
+}
+
+// ---- 导出：缓冲区句柄 ----
+
+/// 缓冲区字节长度。
+pub fn zip_buffer_len(buffer_handle: Int) -> Result<Int, Error> {
+    return api::buffer_len(buffer_handle);
+}
+
+/// 缓冲区全部字节（句柄无效/已关闭时返回空数组）。
+pub fn zip_buffer_bytes(buffer_handle: Int) -> [UInt8] {
+    return api::buffer_bytes(buffer_handle);
+}
+
+/// 将缓冲区内容写入目标文件（自动创建父目录，覆盖已存在文件）；返回写入字节数。
+pub fn zip_buffer_write_file(buffer_handle: Int, dest_path: &String) -> Result<Int, Error> {
+    let dest = plugin_copy_text(dest_path);
+    return api::buffer_write_file(buffer_handle, dest);
+}
+
+/// 关闭缓冲区句柄（幂等）。
+pub fn zip_buffer_close(buffer_handle: Int) -> Unit {
+    api::buffer_close(buffer_handle);
+    return;
+}
+
+// ---- 导出：原始算法 ----
+
+/// 对字节数组执行原始 DEFLATE 压缩（level 0..9，0=STORED），返回缓冲区句柄。
+pub fn zip_deflate_bytes(data: &[UInt8], level: Int) -> Result<Int, Error> {
+    let input = plugin_copy_bytes(data);
+    return api::deflate_bytes(input, level);
+}
+
+/// 对原始 DEFLATE 数据解压，返回缓冲区句柄。
+pub fn zip_inflate_bytes(data: &[UInt8]) -> Result<Int, Error> {
+    let input = plugin_copy_bytes(data);
+    return api::inflate_bytes(input);
+}
+
+/// 计算字节数组的 CRC-32。
+pub fn zip_crc32(data: &[UInt8]) -> Int {
+    let input = plugin_copy_bytes(data);
+    return api::crc32_value(input);
+}

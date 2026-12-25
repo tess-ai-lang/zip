@@ -1,0 +1,465 @@
+// Tess.Zip 纯逻辑层：ZIP 容器格式解析与序列化
+// （本地文件头、中央目录、EOCD、ZIP64 扩展信息与 ZIP64 EOCD/定位器、数据描述符读取兼容）。
+
+import "zip.tess" as zip;
+import "crc32.tess" as crc;
+import "inflate.tess" as inflate;
+
+/// ZIP 中央目录条目元数据。
+pub struct ZipEntry {
+    pub var name_bytes: [UInt8],
+    pub var name: String,
+    pub var method: Int,
+    pub var flags: Int,
+    pub var crc32: Int,
+    pub var compressed_size: Int,
+    pub var uncompressed_size: Int,
+    pub var local_offset: Int,
+    pub var external_attrs: Int,
+    pub var version_made_by: Int,
+    pub var dos_time: Int,
+    pub var dos_date: Int,
+    pub var is_dir: Bool,
+    pub var is_symlink: Bool,
+}
+
+/// 解析后的 ZIP 目录信息。
+pub struct ZipDirectory {
+    pub var entries: [ZipEntry],
+    pub var cd_offset: Int,
+    pub var cd_size: Int,
+    pub var is_zip64: Bool,
+}
+
+/// 从文件尾部向前查找 EOCD（优先注释长度精确匹配者）；未找到返回 -1。
+pub fn find_eocd(bytes: [UInt8]) -> Int {
+    let eocd_sig: Int = zip::SIGNATURE_EOCD;
+    let len = bytes.len();
+    if (len < 22) {
+        return -1;
+    }
+    var start = len - 22 - 65535;
+    if (start < 0) {
+        start = 0;
+    }
+    var fallback = -1;
+    var i = len - 22;
+    while (i >= start) {
+        let sig = zip::read_u32_le(bytes, i);
+        if (sig == eocd_sig) {
+            let comment_len = zip::read_u16_le(bytes, i + 20);
+            if (comment_len >= 0 && i + 22 + comment_len == len) {
+                return i;
+            }
+            if (fallback < 0) {
+                fallback = i;
+            }
+        }
+        i -= 1;
+    }
+    return fallback;
+}
+
+/// 解析归档的中央目录（兼容 ZIP64 与数据描述符，以中央目录记录的尺寸为准）。
+pub fn read_archive_directory(bytes: [UInt8]) -> Result<ZipDirectory, Error> {
+    let len = bytes.len();
+    let limit16: Int = zip::LIMIT_16;
+    let limit32: Int = zip::LIMIT_32;
+    let locator_sig: Int = zip::SIGNATURE_ZIP64_LOCATOR;
+    let zip64_sig: Int = zip::SIGNATURE_ZIP64_EOCD;
+    let central_sig: Int = zip::SIGNATURE_CENTRAL;
+    let extra_id: Int = zip::EXTRA_ID_ZIP64;
+    if (len < 22) {
+        return err(zip::invalid_archive_err("archive is too small"));
+    }
+    let eocd = find_eocd(bytes);
+    if (eocd < 0) {
+        return err(zip::invalid_archive_err("missing end of central directory record"));
+    }
+    let disk = zip::read_u16_le(bytes, eocd + 4);
+    let cd_disk = zip::read_u16_le(bytes, eocd + 6);
+    if (disk != 0 || cd_disk != 0) {
+        return err(zip::invalid_archive_err("multi-disk archives are not supported"));
+    }
+    var entries_total = zip::read_u16_le(bytes, eocd + 10);
+    var cd_size = zip::read_u32_le(bytes, eocd + 12);
+    var cd_offset = zip::read_u32_le(bytes, eocd + 16);
+    var is_zip64 = false;
+    let loc_off = eocd - 20;
+    var has_locator = false;
+    if (loc_off >= 0) {
+        let lsig = zip::read_u32_le(bytes, loc_off);
+        if (lsig == locator_sig) {
+            has_locator = true;
+        }
+    }
+    let saturated = entries_total == limit16 || cd_size == limit32 || cd_offset == limit32;
+    if (has_locator) {
+        let z_off = zip::read_u64_le(bytes, loc_off + 8);
+        if (z_off < 0 || z_off + 56 > len) {
+            return err(zip::invalid_archive_err("ZIP64 end of central directory offset out of range"));
+        }
+        if (zip::read_u32_le(bytes, z_off) != zip64_sig) {
+            return err(zip::invalid_archive_err("invalid ZIP64 end of central directory signature"));
+        }
+        let z_disk = zip::read_u32_le(bytes, z_off + 16);
+        let z_cd_disk = zip::read_u32_le(bytes, z_off + 20);
+        if (z_disk != 0 || z_cd_disk != 0) {
+            return err(zip::invalid_archive_err("multi-disk archives are not supported"));
+        }
+        entries_total = zip::read_u64_le(bytes, z_off + 32);
+        cd_size = zip::read_u64_le(bytes, z_off + 40);
+        cd_offset = zip::read_u64_le(bytes, z_off + 48);
+        is_zip64 = true;
+    } else if (saturated) {
+        return err(zip::invalid_archive_err("missing ZIP64 end of central directory locator"));
+    }
+    if (entries_total < 0 || cd_offset < 0 || cd_size < 0) {
+        return err(zip::invalid_archive_err("invalid central directory bounds"));
+    }
+    if (cd_offset + cd_size > len) {
+        return err(zip::invalid_archive_err("central directory is out of range"));
+    }
+    var entries: [ZipEntry] = [];
+    var cursor = cd_offset;
+    let cd_end = cd_offset + cd_size;
+    var index = 0;
+    while (index < entries_total) {
+        if (cursor + 46 > cd_end) {
+            return err(zip::invalid_archive_err("truncated central directory"));
+        }
+        let sig = zip::read_u32_le(bytes, cursor);
+        if (sig != central_sig) {
+            return err(zip::invalid_archive_err("bad central directory record signature"));
+        }
+        let version_made_by = zip::read_u16_le(bytes, cursor + 4);
+        let flags = zip::read_u16_le(bytes, cursor + 8);
+        let method = zip::read_u16_le(bytes, cursor + 10);
+        let dos_time = zip::read_u16_le(bytes, cursor + 12);
+        let dos_date = zip::read_u16_le(bytes, cursor + 14);
+        let crc_val = zip::read_u32_le(bytes, cursor + 16);
+        var csize = zip::read_u32_le(bytes, cursor + 20);
+        var usize = zip::read_u32_le(bytes, cursor + 24);
+        let name_len = zip::read_u16_le(bytes, cursor + 28);
+        let extra_len = zip::read_u16_le(bytes, cursor + 30);
+        let comment_len = zip::read_u16_le(bytes, cursor + 32);
+        var disk_start = zip::read_u16_le(bytes, cursor + 34);
+        let ext_attrs = zip::read_u32_le(bytes, cursor + 38);
+        var local_offset = zip::read_u32_le(bytes, cursor + 42);
+        if (name_len < 0 || extra_len < 0 || comment_len < 0) {
+            return err(zip::invalid_archive_err("invalid central directory field"));
+        }
+        let record_end = cursor + 46 + name_len + extra_len + comment_len;
+        if (record_end > cd_end) {
+            return err(zip::invalid_archive_err("central directory record out of range"));
+        }
+        let name_bytes = zip::slice_bytes(bytes, cursor + 46, cursor + 46 + name_len);
+        let extra_start = cursor + 46 + name_len;
+        let extra_end = extra_start + extra_len;
+        let need_usize = usize == limit32;
+        let need_csize = csize == limit32;
+        let need_offset = local_offset == limit32;
+        let need_disk = disk_start == limit16;
+        if (need_usize || need_csize || need_offset || need_disk) {
+            var p = extra_start;
+            var found = false;
+            while (p + 4 <= extra_end) {
+                let eid = zip::read_u16_le(bytes, p);
+                let esz = zip::read_u16_le(bytes, p + 2);
+                if (eid < 0 || esz < 0 || p + 4 + esz > extra_end) {
+                    break;
+                }
+                if (eid == extra_id) {
+                    var q = p + 4;
+                    let q_end = p + 4 + esz;
+                    if (need_usize) {
+                        if (q + 8 > q_end) {
+                            return err(zip::invalid_archive_err("truncated ZIP64 extra field"));
+                        }
+                        usize = zip::read_u64_le(bytes, q);
+                        q += 8;
+                    }
+                    if (need_csize) {
+                        if (q + 8 > q_end) {
+                            return err(zip::invalid_archive_err("truncated ZIP64 extra field"));
+                        }
+                        csize = zip::read_u64_le(bytes, q);
+                        q += 8;
+                    }
+                    if (need_offset) {
+                        if (q + 8 > q_end) {
+                            return err(zip::invalid_archive_err("truncated ZIP64 extra field"));
+                        }
+                        local_offset = zip::read_u64_le(bytes, q);
+                        q += 8;
+                    }
+                    if (need_disk) {
+                        if (q + 4 > q_end) {
+                            return err(zip::invalid_archive_err("truncated ZIP64 extra field"));
+                        }
+                        disk_start = zip::read_u32_le(bytes, q);
+                        q += 4;
+                    }
+                    found = true;
+                    break;
+                }
+                p += 4 + esz;
+            }
+            if (!found) {
+                return err(zip::invalid_archive_err("missing ZIP64 extra field"));
+            }
+        }
+        if (disk_start != 0) {
+            return err(zip::invalid_archive_err("multi-disk archives are not supported"));
+        }
+        if (usize < 0 || csize < 0 || local_offset < 0) {
+            return err(zip::invalid_archive_err("invalid entry sizes"));
+        }
+        if (local_offset + 30 > len) {
+            return err(zip::invalid_archive_err("local header offset out of range"));
+        }
+        let name = zip::bytes_to_string(name_bytes);
+        let is_dir = zip::name_is_dir(name_bytes);
+        let is_sym = zip::is_symlink_attrs(version_made_by, ext_attrs);
+        entries.push(ZipEntry {
+            name_bytes: name_bytes,
+            name: name,
+            method: method,
+            flags: flags,
+            crc32: crc_val,
+            compressed_size: csize,
+            uncompressed_size: usize,
+            local_offset: local_offset,
+            external_attrs: ext_attrs,
+            version_made_by: version_made_by,
+            dos_time: dos_time,
+            dos_date: dos_date,
+            is_dir: is_dir,
+            is_symlink: is_sym,
+        });
+        cursor = record_end;
+        index += 1;
+    }
+    return ok(ZipDirectory {
+        entries: entries,
+        cd_offset: cd_offset,
+        cd_size: cd_size,
+        is_zip64: is_zip64
+    });
+}
+
+/// 读取并解压单个条目的内容，校验压缩方法、长度与 CRC-32。
+pub fn read_entry_data(bytes: [UInt8], entry: ZipEntry) -> Result<[UInt8], Error> {
+    if (entry.is_dir) {
+        return err(zip::invalid_argument_err("entry is a directory: " + entry.name));
+    }
+    let flag_enc: Int = zip::FLAG_ENCRYPTED;
+    if ((entry.flags & flag_enc) != 0) {
+        return err(zip::encrypted_entry_err(entry.name));
+    }
+    let method_store: Int = zip::METHOD_STORE;
+    let method_deflate: Int = zip::METHOD_DEFLATE;
+    if (entry.method != method_store && entry.method != method_deflate) {
+        return err(zip::unsupported_method_err("compression method " + entry.method.to_string() + ": " + entry.name));
+    }
+    let local_sig: Int = zip::SIGNATURE_LOCAL;
+    let local_off = entry.local_offset;
+    let len = bytes.len();
+    if (local_off < 0 || local_off + 30 > len) {
+        return err(zip::invalid_archive_err("local header out of range: " + entry.name));
+    }
+    if (zip::read_u32_le(bytes, local_off) != local_sig) {
+        return err(zip::invalid_archive_err("bad local file header signature: " + entry.name));
+    }
+    let name_len = zip::read_u16_le(bytes, local_off + 26);
+    let extra_len = zip::read_u16_le(bytes, local_off + 28);
+    if (name_len < 0 || extra_len < 0) {
+        return err(zip::invalid_archive_err("invalid local header field: " + entry.name));
+    }
+    let data_start = local_off + 30 + name_len + extra_len;
+    if (data_start < 0 || data_start + entry.compressed_size > len) {
+        return err(zip::invalid_archive_err("entry data out of range: " + entry.name));
+    }
+    let compressed = zip::slice_bytes(bytes, data_start, data_start + entry.compressed_size);
+    var out: [UInt8] = [];
+    if (entry.method == method_store) {
+        if (entry.compressed_size != entry.uncompressed_size) {
+            return err(zip::corrupt_data_err("stored entry size mismatch: " + entry.name));
+        }
+        out = compressed;
+    } else {
+        match (inflate::inflate(compressed, entry.uncompressed_size)) {
+            case ok(inflated) => {
+                if (inflated.len() != entry.uncompressed_size) {
+                    return err(zip::corrupt_data_err("uncompressed size mismatch: " + entry.name));
+                }
+                out = inflated;
+            }
+            case err(e) => {
+                return err(Error::new(e.message + " [" + entry.name + "]"));
+            }
+        }
+    }
+    let actual_crc = crc::crc32(out);
+    let expected_crc = entry.crc32 & 0xFFFFFFFF;
+    if (actual_crc != expected_crc) {
+        return err(zip::crc_mismatch_err("crc32 mismatch: " + entry.name));
+    }
+    return ok(out);
+}
+
+/// 追加一个本地文件头记录（不含压缩数据本体）。
+pub fn append_local_record(out: &var [UInt8], name_bytes: [UInt8], flags: Int, method: Int, crc_val: Int, csize: Int, usize: Int, dos_time: Int, dos_date: Int, use64_sizes: Bool) -> Unit {
+    let local_sig: Int = zip::SIGNATURE_LOCAL;
+    let ver20: Int = zip::VERSION_STANDARD;
+    let ver64: Int = zip::VERSION_ZIP64;
+    let limit32: Int = zip::LIMIT_32;
+    let extra_id: Int = zip::EXTRA_ID_ZIP64;
+    zip::push_u32_le(out, local_sig);
+    if (use64_sizes) {
+        zip::push_u16_le(out, ver64);
+    } else {
+        zip::push_u16_le(out, ver20);
+    }
+    zip::push_u16_le(out, flags);
+    zip::push_u16_le(out, method);
+    zip::push_u16_le(out, dos_time);
+    zip::push_u16_le(out, dos_date);
+    zip::push_u32_le(out, crc_val & 0xFFFFFFFF);
+    if (use64_sizes) {
+        zip::push_u32_le(out, limit32);
+        zip::push_u32_le(out, limit32);
+    } else {
+        zip::push_u32_le(out, csize);
+        zip::push_u32_le(out, usize);
+    }
+    zip::push_u16_le(out, name_bytes.len());
+    if (use64_sizes) {
+        zip::push_u16_le(out, 20);
+    } else {
+        zip::push_u16_le(out, 0);
+    }
+    zip::push_bytes(out, name_bytes);
+    if (use64_sizes) {
+        zip::push_u16_le(out, extra_id);
+        zip::push_u16_le(out, 16);
+        zip::push_u64_le(out, usize);
+        zip::push_u64_le(out, csize);
+    }
+    return;
+}
+
+/// 追加一个中央目录记录。
+pub fn append_central_record(out: &var [UInt8], entry: ZipEntry, force_zip64: Bool) -> Unit {
+    let central_sig: Int = zip::SIGNATURE_CENTRAL;
+    let limit32: Int = zip::LIMIT_32;
+    let extra_id: Int = zip::EXTRA_ID_ZIP64;
+    let ver20: Int = zip::VERSION_STANDARD;
+    let ver64: Int = zip::VERSION_ZIP64;
+    let size64 = force_zip64 || entry.uncompressed_size >= limit32 || entry.compressed_size >= limit32;
+    let offset64 = force_zip64 || entry.local_offset >= limit32;
+    var extra_len = 0;
+    if (size64) {
+        extra_len += 16;
+    }
+    if (offset64) {
+        extra_len += 8;
+    }
+    if (extra_len > 0) {
+        extra_len += 4;
+    }
+    let name = entry.name_bytes;
+    zip::push_u32_le(out, central_sig);
+    if (extra_len > 0) {
+        zip::push_u16_le(out, ver64);
+    } else {
+        zip::push_u16_le(out, ver20);
+    }
+    if (extra_len > 0) {
+        zip::push_u16_le(out, ver64);
+    } else {
+        zip::push_u16_le(out, ver20);
+    }
+    zip::push_u16_le(out, entry.flags);
+    zip::push_u16_le(out, entry.method);
+    zip::push_u16_le(out, entry.dos_time);
+    zip::push_u16_le(out, entry.dos_date);
+    zip::push_u32_le(out, entry.crc32 & 0xFFFFFFFF);
+    if (size64) {
+        zip::push_u32_le(out, limit32);
+        zip::push_u32_le(out, limit32);
+    } else {
+        zip::push_u32_le(out, entry.compressed_size);
+        zip::push_u32_le(out, entry.uncompressed_size);
+    }
+    zip::push_u16_le(out, name.len());
+    zip::push_u16_le(out, extra_len);
+    zip::push_u16_le(out, 0);
+    zip::push_u16_le(out, 0);
+    zip::push_u16_le(out, 0);
+    zip::push_u32_le(out, entry.external_attrs);
+    if (offset64) {
+        zip::push_u32_le(out, limit32);
+    } else {
+        zip::push_u32_le(out, entry.local_offset);
+    }
+    zip::push_bytes(out, name);
+    if (extra_len > 0) {
+        zip::push_u16_le(out, extra_id);
+        zip::push_u16_le(out, extra_len - 4);
+        if (size64) {
+            zip::push_u64_le(out, entry.uncompressed_size);
+            zip::push_u64_le(out, entry.compressed_size);
+        }
+        if (offset64) {
+            zip::push_u64_le(out, entry.local_offset);
+        }
+    }
+    return;
+}
+
+/// 追加 EOCD；计数/大小/偏移超限或 force_zip64 时先写 ZIP64 EOCD 与定位器。
+pub fn append_end_records(out: &var [UInt8], count: Int, cd_offset: Int, cd_size: Int, force_zip64: Bool) -> Unit {
+    let eocd_sig: Int = zip::SIGNATURE_EOCD;
+    let z64_sig: Int = zip::SIGNATURE_ZIP64_EOCD;
+    let loc_sig: Int = zip::SIGNATURE_ZIP64_LOCATOR;
+    let limit16: Int = zip::LIMIT_16;
+    let limit32: Int = zip::LIMIT_32;
+    let ver64: Int = zip::VERSION_ZIP64;
+    let use64 = force_zip64 || count >= limit16 || cd_size >= limit32 || cd_offset >= limit32;
+    if (use64) {
+        let z64_pos = out.len();
+        zip::push_u32_le(out, z64_sig);
+        zip::push_u64_le(out, 44);
+        zip::push_u16_le(out, ver64);
+        zip::push_u16_le(out, ver64);
+        zip::push_u32_le(out, 0);
+        zip::push_u32_le(out, 0);
+        zip::push_u64_le(out, count);
+        zip::push_u64_le(out, count);
+        zip::push_u64_le(out, cd_size);
+        zip::push_u64_le(out, cd_offset);
+        zip::push_u32_le(out, loc_sig);
+        zip::push_u32_le(out, 0);
+        zip::push_u64_le(out, z64_pos);
+        zip::push_u32_le(out, 1);
+        zip::push_u32_le(out, eocd_sig);
+        zip::push_u16_le(out, 0);
+        zip::push_u16_le(out, 0);
+        zip::push_u16_le(out, limit16);
+        zip::push_u16_le(out, limit16);
+        zip::push_u32_le(out, limit32);
+        zip::push_u32_le(out, limit32);
+        zip::push_u16_le(out, 0);
+    } else {
+        zip::push_u32_le(out, eocd_sig);
+        zip::push_u16_le(out, 0);
+        zip::push_u16_le(out, 0);
+        zip::push_u16_le(out, count);
+        zip::push_u16_le(out, count);
+        zip::push_u32_le(out, cd_size);
+        zip::push_u32_le(out, cd_offset);
+        zip::push_u16_le(out, 0);
+    }
+    return;
+}

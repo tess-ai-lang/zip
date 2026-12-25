@@ -1,0 +1,53 @@
+[package]
+name = "tess_zip"
+version = "0.1.0"
+
+[lib]
+kind = "cdylib"
+root = "src/zip/tess.zip.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+package_name = { symbol = "tess_zip_package_name" }
+package_version = { symbol = "tess_zip_package_version" }
+package_platform = { symbol = "tess_zip_package_platform" }
+is_error_kind = { symbol = "tess_zip_is_error_kind" }
+is_invalid_argument = { symbol = "tess_zip_is_invalid_argument" }
+is_invalid_archive = { symbol = "tess_zip_is_invalid_archive" }
+is_unsupported_method = { symbol = "tess_zip_is_unsupported_method" }
+is_encrypted_entry = { symbol = "tess_zip_is_encrypted_entry" }
+is_corrupt_data = { symbol = "tess_zip_is_corrupt_data" }
+is_crc_mismatch = { symbol = "tess_zip_is_crc_mismatch" }
+is_io_error = { symbol = "tess_zip_is_io_error" }
+is_not_found = { symbol = "tess_zip_is_not_found" }
+is_closed = { symbol = "tess_zip_is_closed" }
+is_unsafe_path = { symbol = "tess_zip_is_unsafe_path" }
+zip_create_archive = { symbol = "tess_zip_zip_create_archive" }
+zip_compress_file = { symbol = "tess_zip_zip_compress_file" }
+zip_add_file = { symbol = "tess_zip_zip_add_file" }
+zip_add_bytes = { symbol = "tess_zip_zip_add_bytes" }
+zip_add_directory = { symbol = "tess_zip_zip_add_directory" }
+zip_compress_directory = { symbol = "tess_zip_zip_compress_directory" }
+zip_entry_count = { symbol = "tess_zip_zip_entry_count" }
+zip_entry_exists = { symbol = "tess_zip_zip_entry_exists" }
+zip_entry_size = { symbol = "tess_zip_zip_entry_size" }
+zip_entry_compressed_size = { symbol = "tess_zip_zip_entry_compressed_size" }
+zip_entry_method = { symbol = "tess_zip_zip_entry_method" }
+zip_list_entries = { symbol = "tess_zip_zip_list_entries" }
+zip_read_entry = { symbol = "tess_zip_zip_read_entry" }
+zip_extract_entry = { symbol = "tess_zip_zip_extract_entry" }
+zip_extract_archive = { symbol = "tess_zip_zip_extract_archive" }
+zip_buffer_len = { symbol = "tess_zip_zip_buffer_len" }
+zip_buffer_bytes = { symbol = "tess_zip_zip_buffer_bytes" }
+zip_buffer_write_file = { symbol = "tess_zip_zip_buffer_write_file" }
+zip_buffer_close = { symbol = "tess_zip_zip_buffer_close" }
+zip_deflate_bytes = { symbol = "tess_zip_zip_deflate_bytes" }
+zip_inflate_bytes = { symbol = "tess_zip_zip_inflate_bytes" }
+zip_crc32 = { symbol = "tess_zip_zip_crc32" }
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_zip]
+tlb = "dist/tess.zip.0.1.0.tlb"

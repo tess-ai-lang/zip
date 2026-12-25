@@ -1,0 +1,180 @@
+// Tess.Zip 封装层：文件系统读写、目录遍历与递归建目录。
+// 文件读写/存在性/列目录使用 std::fs；单级目录创建使用平台后端 backend::make_dir。
+// 依赖 win.tess（POSIX 构建时替换）。
+
+import std::fs;
+import std::path;
+import std::string;
+import "zip.tess" as zip;
+import "win.tess" as backend;
+
+/// 目录遍历得到的文件项（相对条目名 + 文件系统路径）。
+pub struct FileItem {
+    pub name: String,
+    pub path: String,
+}
+
+/// 目录遍历结果（文件列表 + 相对目录列表）。
+pub struct WalkResult {
+    pub files: [FileItem],
+    pub dirs: [String],
+}
+
+/// 读取整个文件为字节数组（通过 read_text 保留任意字节）。
+pub fn read_file_bytes(file_path: String) -> Result<[UInt8], Error> {
+    if (file_path.len() == 0) {
+        return err(zip::invalid_argument_err("file path is empty"));
+    }
+    match (fs::read_text(file_path)) {
+        case ok(text) => {
+            return ok(zip::string_to_bytes(text));
+        }
+        case err(e) => {
+            return err(zip::io_error_err("read file failed: " + file_path + ": " + e.message));
+        }
+    }
+    return err(zip::io_error_err("read file failed: " + file_path));
+}
+
+/// 写入整个文件（覆盖已存在文件）。
+pub fn write_file_bytes(file_path: String, data: [UInt8]) -> Result<Unit, Error> {
+    if (file_path.len() == 0) {
+        return err(zip::invalid_argument_err("file path is empty"));
+    }
+    match (fs::write_bytes(file_path, data)) {
+        case ok(_) => {
+            return ok(());
+        }
+        case err(e) => {
+            return err(zip::io_error_err("write file failed: " + file_path + ": " + e.message));
+        }
+    }
+    return err(zip::io_error_err("write file failed: " + file_path));
+}
+
+/// 路径是否存在（文件或目录）。
+pub fn path_exists(target: String) -> Bool {
+    if (target.len() == 0) {
+        return false;
+    }
+    return fs::exists(target);
+}
+
+/// 路径是否为目录。
+pub fn path_is_dir(target: String) -> Bool {
+    if (target.len() == 0) {
+        return false;
+    }
+    return fs::is_dir(target);
+}
+
+/// 列出目录条目名（不含 "." 与 ".."，按字节序升序；经平台后端系统调用实现）。
+pub fn list_dir_names(dir_path: String) -> Result<[String], Error> {
+    return backend::list_dir(dir_path);
+}
+
+/// 删除文件（不存在则忽略，失败静默忽略；主要用于测试/示例清理）。
+pub fn remove_file(file_path: String) -> Unit {
+    if (file_path.len() == 0) {
+        return;
+    }
+    if (fs::exists(file_path)) {
+        fs::remove(file_path);
+    }
+    return;
+}
+
+fn is_root_or_drive(parent: String) -> Bool {
+    if (parent.len() == 0 || parent == ".") {
+        return true;
+    }
+    if (parent.len() == 1) {
+        let b = string::byte_at(parent, 0) & 0xFF;
+        if (b == 47 || b == 92) {
+            return true;
+        }
+    }
+    let last = string::byte_at(parent, parent.len() - 1) & 0xFF;
+    if (last == 58) {
+        return true;
+    }
+    return false;
+}
+
+/// 递归创建目录（已存在视为成功；已存在但不是目录时报错）。
+pub fn ensure_dir(dir_path: String) -> Result<Unit, Error> {
+    if (dir_path.len() == 0) {
+        return err(zip::invalid_argument_err("directory path is empty"));
+    }
+    if (fs::is_dir(dir_path)) {
+        return ok(());
+    }
+    if (fs::exists(dir_path)) {
+        return err(zip::io_error_err("path exists and is not a directory: " + dir_path));
+    }
+    let parent = path::dirname(dir_path);
+    if (!is_root_or_drive(parent) && parent != dir_path) {
+        ensure_dir(parent)?;
+    }
+    match (backend::make_dir(dir_path)) {
+        case ok(_) => {
+            return ok(());
+        }
+        case err(e) => {
+            if (fs::is_dir(dir_path)) {
+                return ok(());
+            }
+            return err(e);
+        }
+    }
+    return err(zip::io_error_err("create directory failed: " + dir_path));
+}
+
+/// 写入文件并自动创建缺失的父目录。
+pub fn write_file_with_parents(file_path: String, data: [UInt8]) -> Result<Unit, Error> {
+    if (file_path.len() == 0) {
+        return err(zip::invalid_argument_err("file path is empty"));
+    }
+    let parent = path::dirname(file_path);
+    if (!is_root_or_drive(parent)) {
+        ensure_dir(parent)?;
+    }
+    return write_file_bytes(file_path, data);
+}
+
+fn walk_into(current_dir: String, rel_prefix: String, files: &var [FileItem], dirs: &var [String]) -> Result<Unit, Error> {
+    let names = list_dir_names(current_dir)?;
+    var i = 0;
+    while (i < names.len()) {
+        let name = names[i];
+        if (name != "." && name != "..") {
+            let full = path::join(current_dir, name);
+            var rel = name;
+            if (rel_prefix.len() > 0) {
+                rel = rel_prefix + "/" + name;
+            }
+            if (fs::is_dir(full)) {
+                dirs.push(rel);
+                walk_into(full, rel, files, dirs)?;
+            } else {
+                files.push(FileItem {
+                    name: rel,
+                    path: full
+                });
+            }
+        }
+        i += 1;
+    }
+    return ok(());
+}
+
+/// 递归遍历目录：返回相对名称（'/' 分隔）的文件与目录列表。
+pub fn walk_directory(source_dir: String) -> Result<WalkResult, Error> {
+    var files: [FileItem] = [];
+    var dirs: [String] = [];
+    walk_into(source_dir, "", &var files, &var dirs)?;
+    return ok(WalkResult {
+        files: files,
+        dirs: dirs
+    });
+}

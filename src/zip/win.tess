@@ -1,0 +1,170 @@
+// Tess.Zip — Windows x86-64 平台后端（kernel32.dll）
+//
+// 与 posix.tess 保持完全一致的公开 API：alloc_zero / free_mem / make_dir。
+// 目录创建使用宽字符 API（CreateDirectoryW），路径经 pure::utf8_to_utf16_units
+// 由 UTF-8 转为 UTF-16，支持中文等非 ASCII 路径。
+
+import "zip.tess" as zip;
+
+extern fn GetProcessHeap() -> Int;
+extern fn HeapAlloc(heap: Int, flags: Int, bytes: Int) -> Int;
+extern fn HeapFree(heap: Int, flags: Int, memory: Int) -> Int;
+extern fn GetLastError() -> Int;
+extern fn CreateDirectoryW(path: Int, security: Int) -> Int;
+extern fn FindFirstFileW(pattern: Int, find_data: Int) -> Int;
+extern fn FindNextFileW(find_handle: Int, find_data: Int) -> Int;
+extern fn FindClose(find_handle: Int) -> Int;
+
+const HEAP_ZERO_MEMORY: Int = 8;
+const ERROR_FILE_NOT_FOUND: Int = 2;
+const ERROR_NO_MORE_FILES: Int = 18;
+const ERROR_ALREADY_EXISTS: Int = 183;
+const FIND_DATA_SIZE: Int = 592;
+const FIND_DATA_NAME_OFFSET: Int = 44;
+const MAX_PATH_UNITS: Int = 260;
+
+/// 分配清零的原生内存块；失败（或 bytes <= 0）返回 0。
+pub fn alloc_zero(bytes: Int) -> Int {
+    if (bytes <= 0) {
+        return 0;
+    }
+    var heap: Int = 0;
+    var pointer: Int = 0;
+    unsafe {
+        heap = GetProcessHeap();
+        pointer = HeapAlloc(heap, HEAP_ZERO_MEMORY, bytes);
+    };
+    return pointer;
+}
+
+/// 释放原生内存块（0 忽略）。
+pub fn free_mem(pointer: Int) -> Unit {
+    if (pointer != 0) {
+        var heap: Int = 0;
+        unsafe {
+            heap = GetProcessHeap();
+            HeapFree(heap, 0, pointer);
+        };
+    }
+    return;
+}
+
+/// 创建单级目录（父目录必须已存在；目录已存在视为成功）。
+pub fn make_dir(dir_path: String) -> Result<Unit, Error> {
+    if (dir_path.len() == 0) {
+        return err(zip::invalid_argument_err("directory path is empty"));
+    }
+    let units = zip::utf8_to_utf16_units(dir_path);
+    let bytes = (units.len() + 1) * 2;
+    let buffer = alloc_zero(bytes);
+    if (buffer == 0) {
+        return err(zip::io_error_err("out of memory creating directory: " + dir_path));
+    }
+    var i = 0;
+    while (i < units.len()) {
+        zip::store_u16_at(buffer, i * 2, units[i]);
+        i += 1;
+    }
+    zip::store_u16_at(buffer, units.len() * 2, 0);
+    var created: Int = 0;
+    var code: Int = 0;
+    unsafe {
+        created = CreateDirectoryW(buffer, 0);
+        code = GetLastError();
+    };
+    free_mem(buffer);
+    if (created != 0) {
+        return ok(());
+    }
+    if (code == ERROR_ALREADY_EXISTS) {
+        return ok(());
+    }
+    return err(zip::io_error_err("create directory failed (win32 error " + code.to_string() + "): " + dir_path));
+}
+
+fn read_find_name(find_data: Int) -> String {
+    var units: [Int] = [];
+    var i = 0;
+    while (i < MAX_PATH_UNITS) {
+        let low = zip::load_u8_at(find_data, FIND_DATA_NAME_OFFSET + i * 2);
+        let high = zip::load_u8_at(find_data, FIND_DATA_NAME_OFFSET + i * 2 + 1);
+        let unit = low | (high << 8);
+        if (unit == 0) {
+            break;
+        }
+        units.push(unit);
+        i += 1;
+    }
+    return zip::utf16_units_to_string(units);
+}
+
+/// 列出目录条目名（不含 "." 与 ".."，按字节序升序）；使用 FindFirstFileW 独立上下文。
+pub fn list_dir(dir_path: String) -> Result<[String], Error> {
+    if (dir_path.len() == 0) {
+        return err(zip::invalid_argument_err("directory path is empty"));
+    }
+    let units = zip::utf8_to_utf16_units(dir_path);
+    var pattern = units;
+    pattern.push(92);
+    pattern.push(42);
+    let pattern_bytes = (pattern.len() + 1) * 2;
+    let pattern_ptr = alloc_zero(pattern_bytes);
+    if (pattern_ptr == 0) {
+        return err(zip::io_error_err("out of memory listing directory: " + dir_path));
+    }
+    let find_data = alloc_zero(FIND_DATA_SIZE);
+    if (find_data == 0) {
+        free_mem(pattern_ptr);
+        return err(zip::io_error_err("out of memory listing directory: " + dir_path));
+    }
+    var i = 0;
+    while (i < pattern.len()) {
+        zip::store_u16_at(pattern_ptr, i * 2, pattern[i]);
+        i += 1;
+    }
+    zip::store_u16_at(pattern_ptr, pattern.len() * 2, 0);
+    var names: [String] = [];
+    var handle: Int = 0;
+    var code: Int = 0;
+    unsafe {
+        handle = FindFirstFileW(pattern_ptr, find_data);
+        if (handle == -1) {
+            code = GetLastError();
+        }
+    };
+    if (handle == -1) {
+        free_mem(find_data);
+        free_mem(pattern_ptr);
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_NO_MORE_FILES) {
+            return ok(names);
+        }
+        return err(zip::io_error_err("list directory failed (win32 error " + code.to_string() + "): " + dir_path));
+    }
+    var done = false;
+    var failed = 0;
+    while (!done) {
+        let name = read_find_name(find_data);
+        if (name != "." && name != "..") {
+            names.push(name);
+        }
+        var more: Int = 0;
+        unsafe {
+            more = FindNextFileW(handle, find_data);
+            if (more == 0) {
+                failed = GetLastError();
+            }
+        };
+        if (more == 0) {
+            done = true;
+        }
+    }
+    unsafe {
+        FindClose(handle);
+    };
+    free_mem(find_data);
+    free_mem(pattern_ptr);
+    if (failed != 0 && failed != ERROR_NO_MORE_FILES) {
+        return err(zip::io_error_err("list directory failed (win32 error " + failed.to_string() + "): " + dir_path));
+    }
+    return ok(zip::sort_strings(names));
+}

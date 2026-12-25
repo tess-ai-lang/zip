@@ -1,0 +1,167 @@
+// Tess.Zip — POSIX 平台后端（libc.so.6）
+//
+// 与 win.tess 保持完全一致的公开 API：alloc_zero / free_mem / make_dir。
+// 目录创建使用 mkdir(2)（mode 0755），路径按 UTF-8 直接传入。
+
+import "zip.tess" as zip;
+
+extern fn malloc(size: Int) -> Int;
+extern fn free(pointer: Int) -> Unit;
+extern fn mkdir(path: Int, mode: Int) -> Int;
+extern fn __errno_location() -> Int;
+extern fn opendir(path: Int) -> Int;
+extern fn readdir(dir: Int) -> Int;
+extern fn closedir(dir: Int) -> Int;
+
+const ERRNO_EEXIST: Int = 17;
+const DIR_MODE_0755: Int = 493;
+const DIRENT_RECLEN_OFFSET: Int = 16;
+const DIRENT_NAME_OFFSET: Int = 19;
+const DIRENT_NAME_MAX: Int = 256;
+
+/// 分配清零的原生内存块；失败（或 bytes <= 0）返回 0。
+pub fn alloc_zero(bytes: Int) -> Int {
+    if (bytes <= 0) {
+        return 0;
+    }
+    var pointer: Int = 0;
+    unsafe {
+        pointer = malloc(bytes);
+    };
+    if (pointer != 0) {
+        unsafe {
+            memset(pointer, 0, bytes);
+        };
+    }
+    return pointer;
+}
+
+/// 释放原生内存块（0 忽略）。
+pub fn free_mem(pointer: Int) -> Unit {
+    if (pointer != 0) {
+        unsafe {
+            free(pointer);
+        };
+    }
+    return;
+}
+
+/// 创建单级目录（父目录必须已存在；目录已存在视为成功）。
+pub fn make_dir(dir_path: String) -> Result<Unit, Error> {
+    if (dir_path.len() == 0) {
+        return err(zip::invalid_argument_err("directory path is empty"));
+    }
+    let bytes = zip::string_to_bytes(dir_path);
+    let length = bytes.len();
+    let buffer = alloc_zero(length + 1);
+    if (buffer == 0) {
+        return err(zip::io_error_err("out of memory creating directory: " + dir_path));
+    }
+    var i = 0;
+    while (i < length) {
+        zip::store_u8_at(buffer, i, bytes[i] as Int);
+        i += 1;
+    }
+    zip::store_u8_at(buffer, length, 0);
+    var result: Int = 0;
+    unsafe {
+        result = mkdir(buffer, DIR_MODE_0755);
+    };
+    var code: Int = 0;
+    if (result != 0) {
+        var errno_ptr: Int = 0;
+        unsafe {
+            errno_ptr = __errno_location();
+        };
+        if (errno_ptr != 0) {
+            code = zip::load_u32_at(errno_ptr, 0);
+        }
+    }
+    free_mem(buffer);
+    if (result == 0) {
+        return ok(());
+    }
+    if (code == ERRNO_EEXIST) {
+        return ok(());
+    }
+    return err(zip::io_error_err("create directory failed (errno " + code.to_string() + "): " + dir_path));
+}
+
+fn read_errno() -> Int {
+    var errno_ptr: Int = 0;
+    unsafe {
+        errno_ptr = __errno_location();
+    };
+    if (errno_ptr == 0) {
+        return 0;
+    }
+    return zip::load_u32_at(errno_ptr, 0);
+}
+
+fn read_dirent_name(entry: Int) -> String {
+    var bytes: [UInt8] = [];
+    var i = 0;
+    while (i < DIRENT_NAME_MAX) {
+        let b = zip::load_u8_at(entry, DIRENT_NAME_OFFSET + i);
+        if (b == 0) {
+            break;
+        }
+        bytes.push(b as UInt8);
+        i += 1;
+    }
+    return zip::bytes_to_string(bytes);
+}
+
+/// 列出目录条目名（不含 "." 与 ".."，按字节序升序）；使用 opendir/readdir。
+pub fn list_dir(dir_path: String) -> Result<[String], Error> {
+    if (dir_path.len() == 0) {
+        return err(zip::invalid_argument_err("directory path is empty"));
+    }
+    let path_bytes = zip::string_to_bytes(dir_path);
+    let path_ptr = alloc_zero(path_bytes.len() + 1);
+    if (path_ptr == 0) {
+        return err(zip::io_error_err("out of memory listing directory: " + dir_path));
+    }
+    var i = 0;
+    while (i < path_bytes.len()) {
+        zip::store_u8_at(path_ptr, i, path_bytes[i] as Int);
+        i += 1;
+    }
+    zip::store_u8_at(path_ptr, path_bytes.len(), 0);
+    var dir_ptr: Int = 0;
+    unsafe {
+        dir_ptr = opendir(path_ptr);
+    };
+    free_mem(path_ptr);
+    if (dir_ptr == 0) {
+        let code = read_errno();
+        return err(zip::io_error_err("list directory failed (errno " + code.to_string() + "): " + dir_path));
+    }
+    var names: [String] = [];
+    var done = false;
+    var failed = 0;
+    while (!done) {
+        var entry: Int = 0;
+        unsafe {
+            entry = readdir(dir_ptr);
+        };
+        if (entry == 0) {
+            done = true;
+        } else {
+            let name = read_dirent_name(entry);
+            if (name != "." && name != "..") {
+                names.push(name);
+            }
+        }
+    }
+    if (failed != 0) {
+        unsafe {
+            closedir(dir_ptr);
+        };
+        return err(zip::io_error_err("list directory failed (errno " + failed.to_string() + "): " + dir_path));
+    }
+    unsafe {
+        closedir(dir_ptr);
+    };
+    return ok(zip::sort_strings(names));
+}

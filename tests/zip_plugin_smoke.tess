@@ -1,0 +1,301 @@
+// Tess.Zip L2 插件导出层冒烟校验（仓库根目录运行：tessc run tests/zip_plugin_smoke.tess）
+// 说明：tessc 的 `test` 命令不加载宿主插件清单，故以可执行校验程序形式提供。
+// 覆盖全部 36 个导出：元数据（3）、错误判定（11）、归档创建与压缩（6）、归档查看（6）、
+// 条目读取与解压（3）、缓冲区句柄（4）、原始算法（3）。成功打印 `zip plugin smoke: ok`。
+
+import std::fs;
+import std::string;
+import plugin::tess_zip;
+
+// ---- 结果解包与值参数包装 ----
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return 0;
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return false;
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return;
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return "";
+}
+
+fn expect_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return [];
+}
+
+fn err_int(r: Result<Int, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn err_unit(r: Result<Unit, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn err_bytes(r: Result<[UInt8], Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn text_bytes(text: String) -> [UInt8] {
+    var out: [UInt8] = [];
+    var i = 0;
+    while (i < text.len()) {
+        out.push(string::byte_at(text, i) as UInt8);
+        i += 1;
+    }
+    return out;
+}
+
+fn repeat_text(unit: String, count: Int) -> String {
+    var out = "";
+    var i = 0;
+    while (i < count) {
+        out = out + unit;
+        i += 1;
+    }
+    return out;
+}
+
+fn is_kind(message: String, kind: String) -> Bool {
+    return expect_bool(tess_zip::is_error_kind(&message, &kind), "is_error_kind");
+}
+
+fn write_host_file(file_path: String, text: String) -> Unit {
+    let bytes = text_bytes(text);
+    expect_unit(fs::write_bytes(file_path, bytes), "host write bytes");
+    return;
+}
+
+fn remove_if_exists(file_path: String) -> Unit {
+    if (fs::exists(file_path)) {
+        fs::remove(file_path);
+    }
+    return;
+}
+
+fn main() -> Result<Unit, Error> {
+    let n_note = "docs/note.txt";
+    let n_empty = "";
+    let n_single = "single/source.txt";
+    let n_absent = "absent.txt";
+    let n_prefix = "prefix";
+    let n_prefix_source = "prefix/zip_smoke_source.txt";
+    let n_prefix_note = "prefix/docs/note.txt";
+    let n_source = "zip_smoke_source.txt";
+    let n_escape = "../escape.txt";
+    let n_missing = "missing.txt";
+    // ---- 元数据 ----
+    assert(expect_text(tess_zip::package_name(), "package_name") == "tess.zip", "package name");
+    assert(expect_text(tess_zip::package_version(), "package_version") == "0.1.0", "package version");
+    assert(expect_text(tess_zip::package_platform(), "package_platform") == "win-x64", "package platform");
+
+    // ---- 错误判定（字面量与真实错误路径） ----
+    assert(is_kind("invalid argument: bad", "invalid argument"), "kind match");
+    assert(!is_kind("invalid argument: bad", "closed"), "kind mismatch");
+    let m_inv = "invalid argument: bad";
+    assert(expect_bool(tess_zip::is_invalid_argument(&m_inv), "is_invalid_argument"), "is_invalid_argument");
+    let m_arc = "invalid archive: bad";
+    assert(expect_bool(tess_zip::is_invalid_archive(&m_arc), "is_invalid_archive"), "is_invalid_archive");
+    let m_um = "unsupported method: bad";
+    assert(expect_bool(tess_zip::is_unsupported_method(&m_um), "is_unsupported_method"), "is_unsupported_method");
+    let m_enc = "encrypted entry: bad";
+    assert(expect_bool(tess_zip::is_encrypted_entry(&m_enc), "is_encrypted_entry"), "is_encrypted_entry");
+    let m_cor = "corrupt data: bad";
+    assert(expect_bool(tess_zip::is_corrupt_data(&m_cor), "is_corrupt_data"), "is_corrupt_data");
+    let m_crc = "crc mismatch: bad";
+    assert(expect_bool(tess_zip::is_crc_mismatch(&m_crc), "is_crc_mismatch"), "is_crc_mismatch");
+    let m_io = "io error: bad";
+    assert(expect_bool(tess_zip::is_io_error(&m_io), "is_io_error"), "is_io_error");
+    let m_nf = "not found: bad";
+    assert(expect_bool(tess_zip::is_not_found(&m_nf), "is_not_found"), "is_not_found");
+    let m_cl = "closed: buffer is closed";
+    assert(expect_bool(tess_zip::is_closed(&m_cl), "is_closed"), "is_closed");
+    let m_un = "unsafe path: bad";
+    assert(expect_bool(tess_zip::is_unsafe_path(&m_un), "is_unsafe_path"), "is_unsafe_path");
+
+    // ---- 归档创建与压缩 ----
+    let source_path = "zip_smoke_source.txt";
+    let source_text = "plugin smoke source file content";
+    write_host_file(source_path, source_text);
+    let zip_a = "zip_smoke_a.zip";
+    let zip_b = "zip_smoke_b.zip";
+    let zip_c = "zip_smoke_c.zip";
+    let zip_d = "zip_smoke_d.zip";
+    remove_if_exists(zip_a);
+    remove_if_exists(zip_b);
+    remove_if_exists(zip_c);
+    remove_if_exists(zip_d);
+    expect_unit(tess_zip::zip_create_archive(&zip_a), "create archive");
+    let note_text = repeat_text("note payload note payload note payload ", 12);
+    let note_bytes = text_bytes(note_text);
+    expect_unit(tess_zip::zip_add_bytes(&zip_a, &n_note, &note_bytes, true), "add bytes");
+    expect_unit(tess_zip::zip_add_file(&zip_a, &n_empty, &source_path, false), "add file default name");
+    expect_unit(tess_zip::zip_compress_file(&source_path, &zip_b, &n_single, true), "compress file");
+    assert(expect_bool(tess_zip::zip_entry_exists(&zip_b, &n_single), "compressed entry"), "compress_file entry exists");
+
+    // ---- 归档查看 ----
+    assert(expect_int(tess_zip::zip_entry_count(&zip_a), "entry count") == 2, "archive has two entries");
+    assert(expect_bool(tess_zip::zip_entry_exists(&zip_a, &n_note), "entry exists"), "note exists");
+    assert(!expect_bool(tess_zip::zip_entry_exists(&zip_a, &n_absent), "entry absent"), "absent missing");
+    assert(expect_int(tess_zip::zip_entry_size(&zip_a, &n_note), "entry size") == note_text.len(), "note size");
+    assert(expect_int(tess_zip::zip_entry_compressed_size(&zip_a, &n_note), "entry compressed size") < note_text.len(), "note compressed");
+    assert(expect_int(tess_zip::zip_entry_method(&zip_a, &n_note), "entry method") == 8, "note deflated");
+    let list_json = expect_text(tess_zip::zip_list_entries(&zip_a), "list entries");
+    assert(list_json.contains("\"name\":\"docs/note.txt\""), "json includes note");
+    assert(list_json.contains("\"is_dir\":false"), "json includes file flag");
+
+    // ---- 目录打包（先生成目录） ----
+    let work_dir = "output/zip_smoke_work";
+    let src_dir = work_dir + "/src";
+    let extracted = expect_int(tess_zip::zip_extract_archive(&zip_a, &src_dir), "extract to src");
+    assert(extracted == 2, "two files extracted");
+    let compressed_count = expect_int(tess_zip::zip_compress_directory(&src_dir, &zip_c, true), "compress directory");
+    assert(compressed_count == 2, "two files compressed from dir");
+    let added_count = expect_int(tess_zip::zip_add_directory(&zip_d, &src_dir, &n_prefix, true), "add directory");
+    assert(added_count == 2, "two files added from dir");
+    assert(expect_bool(tess_zip::zip_entry_exists(&zip_d, &n_prefix_source), "prefixed source"), "prefixed entry exists");
+    assert(expect_bool(tess_zip::zip_entry_exists(&zip_d, &n_prefix_note), "prefixed note"), "prefixed nested exists");
+
+    // ---- 条目读取与解压 ----
+    let dest_single = work_dir + "/single/source_copy.txt";
+    let single_size = expect_int(tess_zip::zip_extract_entry(&zip_a, &n_source, &dest_single), "extract entry");
+    assert(single_size == source_text.len(), "extracted single size");
+    let read_handle = expect_int(tess_zip::zip_read_entry(&zip_a, &n_note), "read entry handle");
+    assert(expect_int(tess_zip::zip_buffer_len(read_handle), "buffer len") == note_bytes.len(), "buffer len value");
+    let buffer_data = expect_bytes(tess_zip::zip_buffer_bytes(read_handle), "buffer bytes");
+    assert(buffer_data.len() == note_bytes.len(), "buffer bytes length");
+    let dest_buffer = work_dir + "/buffer_out.txt";
+    assert(expect_int(tess_zip::zip_buffer_write_file(read_handle, &dest_buffer), "buffer write file") == note_bytes.len(), "buffer write size");
+    tess_zip::zip_buffer_close(read_handle)?;
+    let closed_msg = err_int(tess_zip::zip_buffer_len(read_handle), "closed buffer len");
+    assert(expect_bool(tess_zip::is_closed(&closed_msg), "closed predicate"), "closed handle reported");
+
+    // ---- 原始算法 ----
+    let payload = text_bytes(repeat_text("raw deflate payload payload ", 20));
+    let crc_value = expect_int(tess_zip::zip_crc32(&payload), "crc32");
+    assert(crc_value > 0, "crc32 positive");
+    let deflate_handle = expect_int(tess_zip::zip_deflate_bytes(&payload, 6), "deflate bytes");
+    let deflate_len = expect_int(tess_zip::zip_buffer_len(deflate_handle), "deflate len");
+    assert(deflate_len < payload.len(), "deflate shrinks payload");
+    let compressed = expect_bytes(tess_zip::zip_buffer_bytes(deflate_handle), "deflate bytes out");
+    tess_zip::zip_buffer_close(deflate_handle)?;
+    let inflate_handle = expect_int(tess_zip::zip_inflate_bytes(&compressed), "inflate bytes");
+    assert(expect_int(tess_zip::zip_buffer_len(inflate_handle), "inflate len") == payload.len(), "inflate length");
+    let restored = expect_bytes(tess_zip::zip_buffer_bytes(inflate_handle), "inflate bytes out");
+    var equal = restored.len() == payload.len();
+    if (equal) {
+        var i = 0;
+        while (i < payload.len()) {
+            if ((restored[i] as Int) != (payload[i] as Int)) {
+                equal = false;
+            }
+            i += 1;
+        }
+    }
+    assert(equal, "inflate roundtrip matches");
+    tess_zip::zip_buffer_close(inflate_handle)?;
+    tess_zip::zip_buffer_close(0)?;
+
+    // ---- 真实错误路径 ----
+    let bad_level = err_int(tess_zip::zip_deflate_bytes(&payload, 11), "bad level");
+    assert(expect_bool(tess_zip::is_invalid_argument(&bad_level), "bad level kind"), "level rejected");
+    let bad_deflate: [UInt8] = [7, 7];
+    let corrupt = err_int(tess_zip::zip_inflate_bytes(&bad_deflate), "corrupt inflate");
+    assert(expect_bool(tess_zip::is_corrupt_data(&corrupt), "corrupt kind"), "corrupt data reported");
+    let unsafe_msg = err_unit(tess_zip::zip_add_bytes(&zip_a, &n_escape, &bad_deflate, false), "unsafe add");
+    assert(expect_bool(tess_zip::is_unsafe_path(&unsafe_msg), "unsafe kind"), "unsafe path reported");
+    let missing_entry = err_int(tess_zip::zip_extract_entry(&zip_a, &n_missing, &dest_single), "missing entry");
+    assert(expect_bool(tess_zip::is_not_found(&missing_entry), "missing entry kind"), "missing entry reported");
+    let junk_path = "zip_smoke_junk.txt";
+    write_host_file(junk_path, "not a zip archive, definitely not a zip archive");
+    let junk_msg = err_int(tess_zip::zip_entry_count(&junk_path), "junk archive");
+    assert(expect_bool(tess_zip::is_invalid_archive(&junk_msg), "invalid archive kind"), "junk archive reported");
+    let no_archive = "zip_smoke_absent.zip";
+    remove_if_exists(no_archive);
+    let io_msg = err_int(tess_zip::zip_entry_count(&no_archive), "missing archive");
+    assert(expect_bool(tess_zip::is_io_error(&io_msg), "io error kind"), "missing archive reported");
+    let zero_closed = err_int(tess_zip::zip_buffer_len(0), "zero handle");
+    assert(expect_bool(tess_zip::is_closed(&zero_closed), "zero handle closed"), "zero handle reported");
+    let empty_in: [UInt8] = [];
+    let empty_err = err_int(tess_zip::zip_inflate_bytes(&empty_in), "empty inflate");
+    assert(expect_bool(tess_zip::is_corrupt_data(&empty_err), "empty inflate corrupt"), "empty deflate input reported");
+
+    // ---- 清理根目录临时文件 ----
+    remove_if_exists(zip_a);
+    remove_if_exists(zip_b);
+    remove_if_exists(zip_c);
+    remove_if_exists(zip_d);
+    remove_if_exists(source_path);
+    remove_if_exists(junk_path);
+    print("zip plugin smoke: ok\n");
+    return ok(());
+}

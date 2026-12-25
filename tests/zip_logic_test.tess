@@ -1,0 +1,433 @@
+// Tess.Zip 纯逻辑层单元测试（仓库根目录运行：tessc test tests/zip_logic_test.tess）
+// 直接导入纯逻辑层源码（zip / crc32 / deflate / inflate / format / archive），不依赖平台后端与插件清单。
+// 覆盖：CRC-32 标准向量、错误消息与类别判定、字节/文本工具、条目名路径安全、JSON 转义、
+// DEFLATE 参考向量（STORED / 动态 Huffman）、deflate/inflate 往返与损坏检测、
+// ZIP 归档构建/解析/追加/读取、ZIP64 读写与边界、非法归档与重复条目。
+
+import "../src/zip/zip.tess" as zip;
+import "../src/zip/crc32.tess" as crc;
+import "../src/zip/deflate.tess" as deflate;
+import "../src/zip/inflate.tess" as inflate;
+import "../src/zip/format.tess" as fmt;
+import "../src/zip/archive.tess" as archive;
+
+fn text_bytes(text: String) -> [UInt8] {
+    return zip::string_to_bytes(text);
+}
+
+fn expect_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return [];
+}
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return 0;
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return;
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+    return "";
+}
+
+fn err_bytes(r: Result<[UInt8], Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn err_unit(r: Result<Unit, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn err_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn repeat_text(unit: String, count: Int) -> String {
+    var out = "";
+    var i = 0;
+    while (i < count) {
+        out = out + unit;
+        i += 1;
+    }
+    return out;
+}
+
+fn archive_json(bytes: [UInt8]) -> Result<String, Error> {
+    match (fmt::read_archive_directory(bytes)) {
+        case ok(d) => {
+            return ok(archive::entries_to_json(d.entries));
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+    return err(Error::new("unreachable"));
+}
+
+fn byte_seq(count: Int) -> [UInt8] {
+    var out: [UInt8] = [];
+    var i = 0;
+    while (i < count) {
+        let value = ((i * 37 + (i / 7) * 13) % 251) as UInt8;
+        out.push(value);
+        i += 1;
+    }
+    return out;
+}
+
+test "crc32 standard vectors" {
+    let check = text_bytes("123456789");
+    let a = text_bytes("a");
+    let empty: [UInt8] = [];
+    assert(crc::crc32(check) == 0xCBF43926, "crc32 check value");
+    assert(crc::crc32(a) == 0xE8B7BE43, "crc32 of a");
+    assert(crc::crc32(empty) == 0, "crc32 empty");
+}
+
+test "error messages and predicates" {
+    let inv = zip::invalid_argument_message("bad");
+    assert(inv == "invalid argument: bad", "invalid argument message");
+    assert(zip::is_invalid_argument(inv), "is_invalid_argument");
+    assert(zip::is_error_kind(inv, "invalid argument"), "is_error_kind match");
+    assert(!zip::is_error_kind(inv, "invalid"), "is_error_kind needs full kind");
+    assert(!zip::is_error_kind(inv, ""), "empty kind never matches");
+    assert(zip::is_invalid_archive(zip::invalid_archive_message("x")), "is_invalid_archive");
+    assert(zip::is_unsupported_method(zip::unsupported_method_message("x")), "is_unsupported_method");
+    assert(zip::is_encrypted_entry(zip::encrypted_entry_message("x")), "is_encrypted_entry");
+    assert(zip::is_corrupt_data(zip::corrupt_data_message("x")), "is_corrupt_data");
+    assert(zip::is_crc_mismatch(zip::crc_mismatch_message("x")), "is_crc_mismatch");
+    assert(zip::is_io_error(zip::io_error_message("x")), "is_io_error");
+    assert(zip::is_not_found(zip::not_found_message("x")), "is_not_found");
+    assert(zip::is_closed(zip::closed_message("buffer")), "is_closed");
+    assert(zip::is_unsafe_path(zip::unsafe_path_message("x")), "is_unsafe_path");
+    assert(!zip::is_crc_mismatch(zip::corrupt_data_message("x")), "kinds are distinct");
+    let err_a = zip::invalid_argument_err("detail");
+    assert(err_a.message == "invalid argument: detail", "error helper message");
+    assert(zip::is_unsafe_path(zip::unsafe_path_err("detail").message), "unsafe path helper");
+    assert(zip::is_closed(zip::closed_err("buffer").message), "closed helper");
+    assert(zip::closed_err("buffer").message == "closed: buffer is closed", "closed message text");
+}
+
+test "bytes and text helpers" {
+    let text = "hello";
+    let bytes = text_bytes(text);
+    assert(bytes.len() == 5, "string_to_bytes length");
+    assert(zip::bytes_to_string(bytes) == text, "bytes_to_string roundtrip");
+    assert(zip::bytes_equal(bytes, text_bytes("hello")), "bytes_equal true");
+    assert(!zip::bytes_equal(bytes, text_bytes("hellO")), "bytes_equal false");
+    let empty: [UInt8] = [];
+    assert(!zip::bytes_equal(bytes, empty), "bytes_equal length mismatch");
+    var packed: [UInt8] = [];
+    zip::push_u16_le(&var packed, 0x1234);
+    zip::push_u32_le(&var packed, 0x89ABCDEF);
+    zip::push_u64_le(&var packed, 0x0102030405060708);
+    assert(packed.len() == 14, "packed length");
+    assert(zip::read_u16_le(packed, 0) == 0x1234, "read_u16_le");
+    assert(zip::read_u32_le(packed, 2) == 0x89ABCDEF, "read_u32_le");
+    assert(zip::read_u64_le(packed, 6) == 0x0102030405060708, "read_u64_le");
+    assert(zip::read_u16_le(packed, 13) == -1, "read_u16_le out of range");
+    assert(zip::read_u32_le(packed, -1) == -1, "read_u32_le negative offset");
+    let sliced = zip::slice_bytes(packed, 2, 6);
+    assert(sliced.len() == 4, "slice length");
+    assert(zip::read_u32_le(sliced, 0) == 0x89ABCDEF, "slice content");
+    assert(zip::slice_bytes(packed, 10, 100).len() == 4, "slice clamps end");
+    assert(!zip::has_non_ascii(text_bytes("abc")), "ascii only");
+    assert(zip::has_non_ascii(text_bytes("中")), "non ascii detected");
+    let units_ascii = zip::utf8_to_utf16_units("A中");
+    assert(units_ascii.len() == 2, "utf16 ascii+cjk count");
+    assert(units_ascii[0] == 65, "utf16 ascii unit");
+    assert(units_ascii[1] == 0x4E2D, "utf16 cjk unit");
+    let emoji = format("{}", 128512 as Char);
+    let units_emoji = zip::utf8_to_utf16_units(emoji);
+    assert(units_emoji.len() == 2, "utf16 surrogate count");
+    assert(units_emoji[0] == 0xD83D && units_emoji[1] == 0xDE00, "utf16 surrogate values");
+}
+
+test "entry name normalization and safety" {
+    assert(expect_text(zip::normalize_entry_name(text_bytes("a/b.txt")), "plain") == "a/b.txt", "plain path");
+    assert(expect_text(zip::normalize_entry_name(text_bytes("a\\b.txt")), "backslash") == "a/b.txt", "backslash normalized");
+    assert(expect_text(zip::normalize_entry_name(text_bytes("a//b.txt")), "double slash") == "a/b.txt", "empty segment dropped");
+    assert(expect_text(zip::normalize_entry_name(text_bytes("./a/b")), "dot") == "a/b", "dot segment dropped");
+    assert(expect_text(zip::normalize_entry_name(text_bytes("dir/")), "trailing") == "dir", "trailing slash dropped");
+    assert(expect_text(zip::normalize_entry_name(text_bytes("a/./b")), "inner dot") == "a/b", "inner dot dropped");
+    let abs_msg = err_text(zip::normalize_entry_name(text_bytes("/etc/passwd")), "absolute");
+    assert(zip::is_unsafe_path(abs_msg), "absolute path rejected");
+    let win_abs = err_text(zip::normalize_entry_name(text_bytes("\\windows\\x")), "win absolute");
+    assert(zip::is_unsafe_path(win_abs), "leading backslash rejected");
+    let up_msg = err_text(zip::normalize_entry_name(text_bytes("a/../b")), "dotdot");
+    assert(zip::is_unsafe_path(up_msg), "parent traversal rejected");
+    let dotdot_msg = err_text(zip::normalize_entry_name(text_bytes("..")), "dotdot only");
+    assert(zip::is_unsafe_path(dotdot_msg), "bare parent rejected");
+    let drive_msg = err_text(zip::normalize_entry_name(text_bytes("C:/temp/x")), "drive");
+    assert(zip::is_unsafe_path(drive_msg), "drive letter rejected");
+    let colon_msg = err_text(zip::normalize_entry_name(text_bytes("a/b:c")), "colon");
+    assert(zip::is_unsafe_path(colon_msg), "colon rejected");
+    let empty_msg = err_text(zip::normalize_entry_name(text_bytes("")), "empty");
+    assert(zip::is_invalid_argument(empty_msg), "empty name invalid argument");
+    let only_dot = err_text(zip::normalize_entry_name(text_bytes("./.")), "only dot");
+    assert(zip::is_unsafe_path(only_dot), "resolves to nothing rejected");
+    assert(zip::name_is_dir(text_bytes("dir/")), "dir marker slash");
+    assert(zip::name_is_dir(text_bytes("dir\\")), "dir marker backslash");
+    assert(!zip::name_is_dir(text_bytes("dir")), "file not dir marker");
+    assert(!zip::name_is_dir(text_bytes("")), "empty not dir marker");
+    assert(zip::is_symlink_attrs(0x0314, 0xA1FF0000), "unix symlink attrs");
+    assert(!zip::is_symlink_attrs(0x0314, 0x81A40000), "unix regular file attrs");
+    assert(!zip::is_symlink_attrs(0x0014, 0xA1FF0000), "dos host never symlink");
+}
+
+test "json escaping" {
+    let special: [UInt8] = [97, 34, 98, 92, 99, 10, 1];
+    let escaped = zip::json_escape_bytes(special);
+    assert(escaped == "a\\\"b\\\\c\\n\\u0001", "escaped control and quote");
+    let cjk = zip::json_escape_bytes(text_bytes("中文"));
+    assert(cjk == "中文", "utf8 kept verbatim");
+    let plain = zip::json_escape_bytes(text_bytes("a/b c"));
+    assert(plain == "a/b c", "plain text");
+}
+
+test "inflate reference vectors" {
+    let stored: [UInt8] = [1, 12, 0, 243, 255, 104, 101, 108, 108, 111, 32, 115, 116, 111, 114, 101, 100];
+    let stored_out = expect_bytes(inflate::inflate(stored, 12), "stored vector");
+    assert(zip::bytes_to_string(stored_out) == "hello stored", "stored content");
+    assert(inflate::inflate(stored, 11).is_err(), "stored limit enforcement");
+    let dyn: [UInt8] = [237, 202, 199, 17, 128, 48, 16, 67, 209, 86, 84, 2, 57, 148, 67, 48, 25, 22, 140, 77, 170, 30, 134, 19, 5, 112, 212, 237, 107, 244, 76, 163, 176, 216, 182, 232, 145, 107, 217, 39, 84, 114, 160, 179, 227, 188, 66, 54, 165, 97, 158, 123, 200, 174, 19, 165, 212, 239, 160, 165, 165, 165, 165, 165, 165, 165, 165, 165, 253, 90, 199, 245, 252, 32, 140, 226, 36, 101, 177, 254, 171, 27];
+    let expected_text = repeat_text("the quick brown fox jumps over the lazy dog ", 60) + repeat_text("0123456789", 60);
+    let dyn_out = expect_bytes(inflate::inflate(dyn, -1), "dynamic vector");
+    assert(dyn_out.len() == expected_text.len(), "dynamic vector length");
+    assert(zip::bytes_equal(dyn_out, text_bytes(expected_text)), "dynamic vector content");
+    let empty_in: [UInt8] = [];
+    assert(zip::is_corrupt_data(err_bytes(inflate::inflate(empty_in, -1), "empty stream")), "empty stream corrupt");
+    let bad_type: [UInt8] = [7];
+    assert(zip::is_corrupt_data(err_bytes(inflate::inflate(bad_type, -1), "bad block type")), "bad block type corrupt");
+    let truncated: [UInt8] = [11, 73, 45];
+    assert(zip::is_corrupt_data(err_bytes(inflate::inflate(truncated, -1), "truncated")), "truncated stream corrupt");
+    let bad_stored: [UInt8] = [1, 12, 0, 0, 0, 104, 101];
+    assert(zip::is_corrupt_data(err_bytes(inflate::inflate(bad_stored, -1), "bad stored nlen")), "stored nlen check");
+}
+
+test "deflate inflate roundtrip" {
+    let empty: [UInt8] = [];
+    let empty_out = expect_bytes(inflate::inflate(deflate::deflate(empty, 6), -1), "inflate empty");
+    assert(empty_out.len() == 0, "empty roundtrip");
+    let single: [UInt8] = [0];
+    let single_comp = deflate::deflate(single, 6);
+    let single_out = expect_bytes(inflate::inflate(single_comp, -1), "inflate single");
+    assert(zip::bytes_equal(single_out, single), "single byte roundtrip");
+    let text = repeat_text("hello hello hello tess zip zip zip ", 20);
+    let text_data = text_bytes(text);
+    for (level in 0..10) {
+        let compressed = deflate::deflate(text_data, level);
+        let back = expect_bytes(inflate::inflate(compressed, -1), "inflate text");
+        assert(zip::bytes_equal(back, text_data), format("text roundtrip level {}", level));
+        if (level > 0) {
+            assert(compressed.len() < text_data.len(), format("text compresses level {}", level));
+        }
+    }
+    let seq = byte_seq(600);
+    let seq_comp = deflate::deflate(seq, 9);
+    let seq_back = expect_bytes(inflate::inflate(seq_comp, -1), "inflate seq");
+    assert(zip::bytes_equal(seq_back, seq), "sequence roundtrip");
+    let zeros: [UInt8] = [];
+    var zi = 0;
+    while (zi < 4096) {
+        zeros.push(0);
+        zi += 1;
+    }
+    let zeros_comp = deflate::deflate(zeros, 6);
+    assert(zeros_comp.len() < 64, "zeros compress strongly");
+    let zeros_back = expect_bytes(inflate::inflate(zeros_comp, -1), "inflate zeros");
+    assert(zip::bytes_equal(zeros_back, zeros), "zeros roundtrip");
+    let stored_comp = deflate::deflate(text_data, 0);
+    assert(stored_comp.len() == text_data.len() + 5, "level 0 stored overhead");
+    let stored_back = expect_bytes(inflate::inflate(stored_comp, -1), "inflate stored level 0");
+    assert(zip::bytes_equal(stored_back, text_data), "stored roundtrip");
+    var lcg: [UInt8] = [];
+    var seed = 12345;
+    var li = 0;
+    while (li < 500) {
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+        lcg.push((seed % 256) as UInt8);
+        li += 1;
+    }
+    let lcg_comp = deflate::deflate(lcg, 6);
+    let lcg_back = expect_bytes(inflate::inflate(lcg_comp, -1), "inflate pseudo random");
+    assert(zip::bytes_equal(lcg_back, lcg), "pseudo random roundtrip");
+}
+
+test "archive build parse and append" {
+    let empty_archive = archive::build_empty_archive();
+    assert(empty_archive.len() == 22, "empty archive length");
+    let empty_dir = fmt::read_archive_directory(empty_archive);
+    match (empty_dir) {
+        case ok(d) => {
+            assert(d.entries.len() == 0, "empty archive has no entries");
+            assert(!d.is_zip64, "empty archive not zip64");
+        }
+        case err(e) => {
+            panic(format("parse empty archive: {}", e.message));
+        }
+    }
+    let empty: [UInt8] = [];
+    let content = text_bytes("hello world");
+    let arch1 = expect_bytes(archive::add_entry(empty, "hello.txt", content, false, 6, false, false), "add store entry");
+    let parsed = fmt::read_archive_directory(arch1);
+    match (parsed) {
+        case ok(d) => {
+            assert(d.entries.len() == 1, "one entry");
+            let e = d.entries[0];
+            assert(e.name == "hello.txt", "entry name");
+            assert(e.method == zip::METHOD_STORE, "store method");
+            assert(e.uncompressed_size == 11, "entry size");
+            assert(e.compressed_size == 11, "entry compressed size");
+            assert(e.crc32 == 0x0D4A1185, "entry crc32");
+            assert(!e.is_dir, "not a dir");
+            assert(!e.is_symlink, "not a symlink");
+        }
+        case err(e) => {
+            panic(format("parse archive: {}", e.message));
+        }
+    }
+    let read_back = expect_bytes(archive::read_entry_by_name(arch1, "hello.txt"), "read entry");
+    assert(zip::bytes_equal(read_back, content), "entry content matches");
+    let json1 = expect_text(archive_json(arch1), "list json");
+    assert(json1 == "[{\"name\":\"hello.txt\",\"method\":0,\"size\":11,\"compressed_size\":11,\"crc32\":222957957,\"is_dir\":false}]", "list json content");
+    let repeated = text_bytes(repeat_text("compress me compress me compress me ", 30));
+    let arch2 = expect_bytes(archive::add_entry(arch1, "docs/repeated.txt", repeated, true, 6, false, false), "add compressed entry");
+    let parsed2 = fmt::read_archive_directory(arch2);
+    match (parsed2) {
+        case ok(d) => {
+            assert(d.entries.len() == 2, "two entries after append");
+            let e0 = d.entries[0];
+            let e1 = d.entries[1];
+            assert(e0.name == "hello.txt", "first entry preserved");
+            assert(e1.name == "docs/repeated.txt", "second entry name");
+            assert(e1.method == zip::METHOD_DEFLATE, "second entry deflated");
+            assert(e1.compressed_size < e1.uncompressed_size, "second entry smaller");
+        }
+        case err(e) => {
+            panic(format("parse appended archive: {}", e.message));
+        }
+    }
+    let back0 = expect_bytes(archive::read_entry_by_name(arch2, "hello.txt"), "read first");
+    assert(zip::bytes_equal(back0, content), "first content preserved");
+    let back1 = expect_bytes(archive::read_entry_by_name(arch2, "docs/repeated.txt"), "read second");
+    assert(zip::bytes_equal(back1, repeated), "second content matches");
+    let dup_msg = err_bytes(archive::add_entry(arch2, "hello.txt", content, false, 6, false, false), "duplicate");
+    assert(zip::is_invalid_argument(dup_msg), "duplicate entry refused");
+    let dir_entry: [UInt8] = [];
+    let arch3 = expect_bytes(archive::add_entry(arch2, "docs", dir_entry, false, 6, true, false), "add dir entry");
+    let parsed3 = fmt::read_archive_directory(arch3);
+    match (parsed3) {
+        case ok(d) => {
+            assert(d.entries.len() == 3, "three entries with dir");
+            let e2 = d.entries[2];
+            assert(e2.name == "docs/", "dir entry trailing slash");
+            assert(e2.is_dir, "dir entry flagged");
+            assert(e2.method == zip::METHOD_STORE, "dir entry stored");
+            assert(e2.crc32 == 0, "dir entry crc zero");
+        }
+        case err(e) => {
+            panic(format("parse archive with dir: {}", e.message));
+        }
+    }
+    let dir_read = err_bytes(archive::read_entry_by_name(arch3, "docs"), "read dir");
+    assert(zip::is_invalid_argument(dir_read), "reading directory entry refused");
+}
+
+test "zip64 write and read" {
+    let empty: [UInt8] = [];
+    let payload = text_bytes("zip64 payload payload payload");
+    let arch = expect_bytes(archive::add_entry(empty, "big.bin", payload, true, 6, false, true), "add zip64 entry");
+    let parsed = fmt::read_archive_directory(arch);
+    match (parsed) {
+        case ok(d) => {
+            assert(d.is_zip64, "zip64 archive detected");
+            assert(d.entries.len() == 1, "zip64 one entry");
+            assert(d.entries[0].uncompressed_size == payload.len(), "zip64 size");
+        }
+        case err(e) => {
+            panic(format("parse zip64 archive: {}", e.message));
+        }
+    }
+    let back = expect_bytes(archive::read_entry_by_name(arch, "big.bin"), "read zip64 entry");
+    assert(zip::bytes_equal(back, payload), "zip64 content");
+}
+
+test "unsafe names and invalid archives" {
+    let empty: [UInt8] = [];
+    let content = text_bytes("x");
+    let msg1 = err_bytes(archive::add_entry(empty, "../evil.txt", content, false, 6, false, false), "dotdot add");
+    assert(zip::is_unsafe_path(msg1), "dotdot entry refused");
+    let msg2 = err_bytes(archive::add_entry(empty, "/etc/passwd", content, false, 6, false, false), "abs add");
+    assert(zip::is_unsafe_path(msg2), "absolute entry refused");
+    let msg3 = err_bytes(archive::add_entry(empty, "", content, false, 6, false, false), "empty add");
+    assert(zip::is_invalid_argument(msg3), "empty entry refused");
+    let junk = text_bytes("this is definitely not a zip archive at all");
+    let junk_res = fmt::read_archive_directory(junk);
+    assert(junk_res.is_err(), "junk is not an archive");
+    let empty_res = fmt::read_archive_directory(empty);
+    assert(empty_res.is_err(), "empty bytes not an archive");
+    let valid = expect_bytes(archive::add_entry(empty, "a.txt", content, false, 6, false, false), "build valid");
+    let truncated = zip::slice_bytes(valid, 0, valid.len() - 5);
+    let trunc_res = fmt::read_archive_directory(truncated);
+    assert(trunc_res.is_err(), "truncated archive rejected");
+    let missing_entry = err_bytes(archive::read_entry_by_name(valid, "missing.txt"), "missing entry");
+    assert(zip::is_not_found(missing_entry), "missing entry not found");
+}

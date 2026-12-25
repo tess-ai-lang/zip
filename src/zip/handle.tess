@@ -1,0 +1,103 @@
+// Tess.Zip 句柄/控制块层：原生缓冲区句柄（Int 指针 → 64 字节原生控制块）。
+//
+// 控制块布局（pure::CB_*）：魔数、类型、关闭标记、数据长度、数据指针。
+// 数据区为独立原生内存块。关闭时释放数据并置关闭标记（控制块保留以保证
+// 重复 close 安全，句柄校验可返回 closed 错误）。依赖 win.tess（POSIX 构建时替换）。
+
+import "zip.tess" as zip;
+import "win.tess" as backend;
+
+/// 分配缓冲区句柄并复制数据，返回句柄（原生指针）。
+pub fn alloc_buffer(data: [UInt8]) -> Result<Int, Error> {
+    let block = backend::alloc_zero(zip::CB_SIZE);
+    if (block == 0) {
+        return err(zip::io_error_err("out of memory allocating buffer handle"));
+    }
+    let length = data.len();
+    var data_ptr = 0;
+    if (length > 0) {
+        data_ptr = backend::alloc_zero(length);
+        if (data_ptr == 0) {
+            backend::free_mem(block);
+            return err(zip::io_error_err("out of memory allocating buffer data"));
+        }
+        var i = 0;
+        while (i < length) {
+            zip::store_u8_at(data_ptr, i, data[i] as Int);
+            i += 1;
+        }
+    }
+    zip::store_i64_at(block, zip::CB_OFF_MAGIC, zip::CB_MAGIC);
+    zip::store_i64_at(block, zip::CB_OFF_KIND, zip::KIND_BUFFER);
+    zip::store_i64_at(block, zip::CB_OFF_CLOSED, 0);
+    zip::store_i64_at(block, zip::CB_OFF_LEN, length);
+    zip::store_i64_at(block, zip::CB_OFF_DATA, data_ptr);
+    return ok(block);
+}
+
+/// 校验句柄并返回控制块指针；无效/类型不符/已关闭返回对应错误。
+pub fn validate_buffer(handle_id: Int) -> Result<Int, Error> {
+    if (handle_id <= 0) {
+        return err(zip::closed_err("buffer"));
+    }
+    if (zip::load_i64_at(handle_id, zip::CB_OFF_MAGIC) != zip::CB_MAGIC) {
+        return err(zip::invalid_argument_err("invalid buffer handle"));
+    }
+    if (zip::load_i64_at(handle_id, zip::CB_OFF_KIND) != zip::KIND_BUFFER) {
+        return err(zip::invalid_argument_err("handle kind mismatch: expected buffer"));
+    }
+    if (zip::load_i64_at(handle_id, zip::CB_OFF_CLOSED) != 0) {
+        return err(zip::closed_err("buffer"));
+    }
+    return ok(handle_id);
+}
+
+/// 读取缓冲区字节长度。
+pub fn buffer_len(handle_id: Int) -> Result<Int, Error> {
+    let block = validate_buffer(handle_id)?;
+    return ok(zip::load_i64_at(block, zip::CB_OFF_LEN));
+}
+
+/// 读取缓冲区全部字节；句柄无效/已关闭时返回空数组。
+pub fn buffer_bytes(handle_id: Int) -> [UInt8] {
+    var out: [UInt8] = [];
+    match (validate_buffer(handle_id)) {
+        case ok(block) => {
+            let length = zip::load_i64_at(block, zip::CB_OFF_LEN);
+            let data_ptr = zip::load_i64_at(block, zip::CB_OFF_DATA);
+            var i = 0;
+            while (i < length) {
+                out.push((zip::load_u8_at(data_ptr, i) & 0xFF) as UInt8);
+                i += 1;
+            }
+        }
+        case err(_) => {
+            return out;
+        }
+    }
+    return out;
+}
+
+/// 关闭缓冲区句柄（释放数据区，幂等；无效句柄忽略）。
+pub fn buffer_close(handle_id: Int) -> Unit {
+    if (handle_id <= 0) {
+        return;
+    }
+    if (zip::load_i64_at(handle_id, zip::CB_OFF_MAGIC) != zip::CB_MAGIC) {
+        return;
+    }
+    if (zip::load_i64_at(handle_id, zip::CB_OFF_KIND) != zip::KIND_BUFFER) {
+        return;
+    }
+    if (zip::load_i64_at(handle_id, zip::CB_OFF_CLOSED) != 0) {
+        return;
+    }
+    let data_ptr = zip::load_i64_at(handle_id, zip::CB_OFF_DATA);
+    if (data_ptr != 0) {
+        backend::free_mem(data_ptr);
+    }
+    zip::store_i64_at(handle_id, zip::CB_OFF_DATA, 0);
+    zip::store_i64_at(handle_id, zip::CB_OFF_LEN, 0);
+    zip::store_i64_at(handle_id, zip::CB_OFF_CLOSED, 1);
+    return;
+}
