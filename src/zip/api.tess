@@ -12,28 +12,36 @@ import "archive.tess" as archive;
 import "handle.tess" as handle;
 import "fileio.tess" as fileio;
 
-/// 目录打包结果：完整归档字节 + 新增文件条目数。
-pub struct BuildOutcome {
-    pub bytes: [UInt8],
-    pub file_count: Int,
-}
-
-fn read_archive_checked(archive_path: String) -> Result<[UInt8], Error> {
+fn read_archive_into(archive_path: String, out: &var [UInt8]) -> Result<Unit, Error> {
     if (archive_path.len() == 0) {
         return err(zip::invalid_argument_err("archive path is empty"));
     }
-    return fileio::read_file_bytes(archive_path);
+    return fileio::read_file_into(archive_path, out);
 }
 
-fn load_for_update(archive_path: String) -> Result<[UInt8], Error> {
+fn load_for_update(archive_path: String, out: &var [UInt8]) -> Result<Unit, Error> {
     if (archive_path.len() == 0) {
         return err(zip::invalid_argument_err("archive path is empty"));
     }
     if (!fileio::path_exists(archive_path)) {
-        let empty: [UInt8] = [];
-        return ok(empty);
+        return ok(());
     }
-    return fileio::read_file_bytes(archive_path);
+    return fileio::read_file_into(archive_path, out);
+}
+
+fn empty_directory() -> fmt::ZipDirectory {
+    return fmt::ZipDirectory {
+        entries: [],
+        cd_offset: 0,
+        cd_size: 0,
+        is_zip64: false
+    };
+}
+
+fn load_directory(archive_path: String, dir: &var fmt::ZipDirectory) -> Result<Unit, Error> {
+    var bytes: [UInt8] = [];
+    read_archive_into(archive_path, &var bytes)?;
+    return archive::parse_directory_into(&bytes, dir);
 }
 
 // ---- 归档创建与压缩 ----
@@ -44,16 +52,18 @@ pub fn create_archive(archive_path: String) -> Result<Unit, Error> {
         return err(zip::invalid_argument_err("archive path is empty"));
     }
     let bytes = archive::build_empty_archive();
-    return fileio::write_file_bytes(archive_path, bytes);
+    return fileio::write_file_bytes(archive_path, &bytes);
 }
 
 /// 向归档追加内存字节条目（归档不存在时自动创建）。
-pub fn add_bytes(archive_path: String, entry_name: String, content: [UInt8], compress: Bool) -> Result<Unit, Error> {
-    let existing = load_for_update(archive_path)?;
-    var builder = archive::builder_from_bytes(existing, false)?;
+pub fn add_bytes(archive_path: String, entry_name: String, content: &[UInt8], compress: Bool) -> Result<Unit, Error> {
+    var existing: [UInt8] = [];
+    load_for_update(archive_path, &var existing)?;
+    var builder = archive::builder_new(false);
+    archive::builder_from_bytes_into(&existing, false, &var builder)?;
     archive::builder_add(&var builder, entry_name, content, compress, zip::DEFAULT_LEVEL, false)?;
     let result = archive::builder_finish(&builder);
-    return fileio::write_file_bytes(archive_path, result);
+    return fileio::write_file_bytes(archive_path, &result);
 }
 
 /// 向归档追加文件条目（归档不存在时自动创建）；entry_name 为空时使用源文件名。
@@ -71,8 +81,9 @@ pub fn add_file(archive_path: String, entry_name: String, file_path: String, com
     if (target_name.len() == 0) {
         target_name = path::basename(file_path);
     }
-    let content = fileio::read_file_bytes(file_path)?;
-    return add_bytes(archive_path, target_name, content, compress);
+    var content: [UInt8] = [];
+    fileio::read_file_into(file_path, &var content)?;
+    return add_bytes(archive_path, target_name, &content, compress);
 }
 
 /// 将单个文件压缩为独立归档（覆盖已存在归档）。
@@ -93,36 +104,39 @@ pub fn compress_file(source_file: String, archive_path: String, entry_name: Stri
     if (target_name.len() == 0) {
         target_name = path::basename(source_file);
     }
-    let content = fileio::read_file_bytes(source_file)?;
+    var content: [UInt8] = [];
+    fileio::read_file_into(source_file, &var content)?;
     var builder = archive::builder_new(false);
-    archive::builder_add(&var builder, target_name, content, compress, zip::DEFAULT_LEVEL, false)?;
+    archive::builder_add(&var builder, target_name, &content, compress, zip::DEFAULT_LEVEL, false)?;
     let result = archive::builder_finish(&builder);
-    return fileio::write_file_bytes(archive_path, result);
+    return fileio::write_file_bytes(archive_path, &result);
 }
 
-fn append_directory(existing: [UInt8], source_dir: String, normalized_prefix: String, compress: Bool) -> Result<BuildOutcome, Error> {
-    var builder = archive::builder_from_bytes(existing, false)?;
+fn append_directory(existing: &[UInt8], source_dir: String, normalized_prefix: String, compress: Bool, out_bytes: &var [UInt8]) -> Result<Int, Error> {
+    var builder = archive::builder_new(false);
+    archive::builder_from_bytes_into(existing, false, &var builder)?;
     let walked = fileio::walk_directory(source_dir)?;
     let empty: [UInt8] = [];
     var di = 0;
     while (di < walked.dirs.len()) {
-        archive::builder_add(&var builder, normalized_prefix + walked.dirs[di], empty, compress, zip::DEFAULT_LEVEL, true)?;
+        let dir_name = normalized_prefix + walked.dirs[di];
+        archive::builder_add(&var builder, dir_name, &empty, compress, zip::DEFAULT_LEVEL, true)?;
         di += 1;
     }
     var file_count = 0;
     var fi = 0;
     while (fi < walked.files.len()) {
         let item = walked.files[fi];
-        let content = fileio::read_file_bytes(item.path)?;
-        archive::builder_add(&var builder, normalized_prefix + item.name, content, compress, zip::DEFAULT_LEVEL, false)?;
+        var content: [UInt8] = [];
+        fileio::read_file_into(item.path, &var content)?;
+        let file_name = normalized_prefix + item.name;
+        archive::builder_add(&var builder, file_name, &content, compress, zip::DEFAULT_LEVEL, false)?;
         file_count += 1;
         fi += 1;
     }
     let bytes = archive::builder_finish(&builder);
-    return ok(BuildOutcome {
-        bytes: bytes,
-        file_count: file_count
-    });
+    zip::push_bytes(out_bytes, &bytes);
+    return ok(file_count);
 }
 
 fn validate_source_dir(source_dir: String) -> Result<Unit, Error> {
@@ -146,13 +160,15 @@ pub fn add_directory(archive_path: String, source_dir: String, prefix: String, c
     validate_source_dir(source_dir)?;
     var normalized_prefix = "";
     if (prefix.len() > 0) {
-        let normalized = zip::normalize_entry_text(prefix)?;
+        let normalized = zip::normalize_entry_text(&prefix)?;
         normalized_prefix = normalized + "/";
     }
-    let existing = load_for_update(archive_path)?;
-    let outcome = append_directory(existing, source_dir, normalized_prefix, compress)?;
-    fileio::write_file_bytes(archive_path, outcome.bytes)?;
-    return ok(outcome.file_count);
+    var existing: [UInt8] = [];
+    load_for_update(archive_path, &var existing)?;
+    var outcome: [UInt8] = [];
+    let count = append_directory(&existing, source_dir, normalized_prefix, compress, &var outcome)?;
+    fileio::write_file_bytes(archive_path, &outcome)?;
+    return ok(count);
 }
 
 /// 将目录递归压缩为归档（覆盖已存在归档）；返回文件条目数。
@@ -162,33 +178,36 @@ pub fn compress_directory(source_dir: String, archive_path: String, compress: Bo
     }
     validate_source_dir(source_dir)?;
     let empty: [UInt8] = [];
-    let outcome = append_directory(empty, source_dir, "", compress)?;
-    fileio::write_file_bytes(archive_path, outcome.bytes)?;
-    return ok(outcome.file_count);
+    var outcome: [UInt8] = [];
+    let count = append_directory(&empty, source_dir, "", compress, &var outcome)?;
+    fileio::write_file_bytes(archive_path, &outcome)?;
+    return ok(count);
 }
 
 // ---- 归档查看 ----
 
 /// 归档条目总数。
 pub fn entry_count(archive_path: String) -> Result<Int, Error> {
-    let bytes = read_archive_checked(archive_path)?;
-    let dir = archive::parse_directory(bytes)?;
+    var dir = empty_directory();
+    load_directory(archive_path, &var dir)?;
     return ok(dir.entries.len());
 }
 
 /// 指定条目是否存在（名称会先校验并规范化）。
 pub fn entry_exists(archive_path: String, entry_name: String) -> Result<Bool, Error> {
-    let normalized = zip::normalize_entry_text(entry_name)?;
-    let bytes = read_archive_checked(archive_path)?;
-    let dir = archive::parse_directory(bytes)?;
-    return ok(archive::find_entry_index(dir.entries, normalized) >= 0);
+    let normalized = zip::normalize_entry_text(&entry_name)?;
+    var dir = empty_directory();
+    load_directory(archive_path, &var dir)?;
+    let entries = dir.entries;
+    return ok(archive::find_entry_index(&entries, &normalized) >= 0);
 }
 
 fn entry_field(archive_path: String, entry_name: String, field: Int) -> Result<Int, Error> {
-    let normalized = zip::normalize_entry_text(entry_name)?;
-    let bytes = read_archive_checked(archive_path)?;
-    let dir = archive::parse_directory(bytes)?;
-    let index = archive::find_entry_index(dir.entries, normalized);
+    let normalized = zip::normalize_entry_text(&entry_name)?;
+    var dir = empty_directory();
+    load_directory(archive_path, &var dir)?;
+    let entries = dir.entries;
+    let index = archive::find_entry_index(&entries, &normalized);
     if (index < 0) {
         return err(zip::not_found_err("entry not found: " + normalized));
     }
@@ -219,19 +238,22 @@ pub fn entry_method(archive_path: String, entry_name: String) -> Result<Int, Err
 
 /// 条目清单 JSON 数组。
 pub fn list_entries(archive_path: String) -> Result<String, Error> {
-    let bytes = read_archive_checked(archive_path)?;
-    let dir = archive::parse_directory(bytes)?;
-    return ok(archive::entries_to_json(dir.entries));
+    var dir = empty_directory();
+    load_directory(archive_path, &var dir)?;
+    let entries = dir.entries;
+    return ok(archive::entries_to_json(&entries));
 }
 
 // ---- 条目读取与解压 ----
 
 /// 读取条目内容到缓冲区句柄，返回句柄。
 pub fn read_entry(archive_path: String, entry_name: String) -> Result<Int, Error> {
-    let normalized = zip::normalize_entry_text(entry_name)?;
-    let bytes = read_archive_checked(archive_path)?;
-    let data = archive::read_entry_by_name(bytes, normalized)?;
-    return handle::alloc_buffer(data);
+    let normalized = zip::normalize_entry_text(&entry_name)?;
+    var bytes: [UInt8] = [];
+    read_archive_into(archive_path, &var bytes)?;
+    var data: [UInt8] = [];
+    archive::read_entry_by_name_into(&bytes, normalized, &var data)?;
+    return handle::alloc_buffer(&data);
 }
 
 /// 将指定条目解压到目标文件（自动创建父目录，覆盖已存在文件）；返回解压字节数。
@@ -239,10 +261,12 @@ pub fn extract_entry(archive_path: String, entry_name: String, dest_path: String
     if (dest_path.len() == 0) {
         return err(zip::invalid_argument_err("destination path is empty"));
     }
-    let normalized = zip::normalize_entry_text(entry_name)?;
-    let bytes = read_archive_checked(archive_path)?;
-    let data = archive::read_entry_by_name(bytes, normalized)?;
-    fileio::write_file_with_parents(dest_path, data)?;
+    let normalized = zip::normalize_entry_text(&entry_name)?;
+    var bytes: [UInt8] = [];
+    read_archive_into(archive_path, &var bytes)?;
+    var data: [UInt8] = [];
+    archive::read_entry_by_name_into(&bytes, normalized, &var data)?;
+    fileio::write_file_with_parents(dest_path, &data)?;
     return ok(data.len());
 }
 
@@ -251,21 +275,25 @@ pub fn extract_archive(archive_path: String, target_dir: String) -> Result<Int, 
     if (target_dir.len() == 0) {
         return err(zip::invalid_argument_err("target directory path is empty"));
     }
-    let bytes = read_archive_checked(archive_path)?;
-    let dir = archive::parse_directory(bytes)?;
+    var bytes: [UInt8] = [];
+    read_archive_into(archive_path, &var bytes)?;
+    var dir = empty_directory();
+    archive::parse_directory_into(&bytes, &var dir)?;
     fileio::ensure_dir(target_dir)?;
     var count = 0;
     var i = 0;
     while (i < dir.entries.len()) {
         let entry = dir.entries[i];
         if (!entry.is_symlink) {
-            let normalized = zip::normalize_entry_name(entry.name_bytes)?;
+            let entry_name_bytes = entry.name_bytes;
+            let normalized = zip::normalize_entry_name(&entry_name_bytes)?;
             let dest = path::join(target_dir, normalized);
             if (entry.is_dir) {
                 fileio::ensure_dir(dest)?;
             } else {
-                let data = fmt::read_entry_data(bytes, entry)?;
-                fileio::write_file_with_parents(dest, data)?;
+                var data: [UInt8] = [];
+                fmt::read_entry_data_into(&bytes, &entry, &var data)?;
+                fileio::write_file_with_parents(dest, &data)?;
                 count += 1;
             }
         }
@@ -293,7 +321,7 @@ pub fn buffer_write_file(handle_id: Int, dest_path: String) -> Result<Int, Error
     }
     let block = handle::validate_buffer(handle_id)?;
     let data = handle::buffer_bytes(block);
-    fileio::write_file_with_parents(dest_path, data)?;
+    fileio::write_file_with_parents(dest_path, &data)?;
     return ok(data.len());
 }
 
@@ -306,23 +334,24 @@ pub fn buffer_close(handle_id: Int) -> Unit {
 // ---- 原始算法 ----
 
 /// 对字节数组执行原始 DEFLATE 压缩（level 0..9，0=STORED），返回缓冲区句柄。
-pub fn deflate_bytes(data: [UInt8], level: Int) -> Result<Int, Error> {
+pub fn deflate_bytes(data: &[UInt8], level: Int) -> Result<Int, Error> {
     let min_level: Int = zip::LEVEL_MIN;
     let max_level: Int = zip::LEVEL_MAX;
     if (level < min_level || level > max_level) {
         return err(zip::invalid_argument_err("compression level out of range: " + level.to_string()));
     }
     let compressed = deflate::deflate(data, level);
-    return handle::alloc_buffer(compressed);
+    return handle::alloc_buffer(&compressed);
 }
 
 /// 对原始 DEFLATE 数据解压，返回缓冲区句柄。
-pub fn inflate_bytes(data: [UInt8]) -> Result<Int, Error> {
-    let inflated = inflate::inflate(data, -1)?;
-    return handle::alloc_buffer(inflated);
+pub fn inflate_bytes(data: &[UInt8]) -> Result<Int, Error> {
+    var inflated: [UInt8] = [];
+    inflate::inflate_into(data, -1, &var inflated)?;
+    return handle::alloc_buffer(&inflated);
 }
 
 /// 计算字节数组的 CRC-32。
-pub fn crc32_value(data: [UInt8]) -> Int {
+pub fn crc32_value(data: &[UInt8]) -> Int {
     return crc::crc32(data);
 }

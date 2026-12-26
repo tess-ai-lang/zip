@@ -1,21 +1,26 @@
 // Tess.Zip 纯逻辑层：CRC-32（IEEE 802.3，反射多项式 0xEDB88320）。
 
-/// 计算字节数组的 CRC-32 校验值（0..0xFFFFFFFF）。
-pub fn crc32(data: [UInt8]) -> Int {
-    var crc = 0xFFFFFFFF;
-    let n = data.len();
-    var i = 0;
-    while (i < n) {
-        crc = crc ^ (data[i] as Int);
-        var k = 0;
-        while (k < 8) {
-            if ((crc & 1) != 0) {
-                crc = (crc >> 1) ^ 0xEDB88320;
-            } else {
-                crc = crc >> 1;
-            }
-            k += 1;
+/// 以给定中间状态（初始 0xFFFFFFFF）更新一个字节的 CRC-32 状态。
+pub fn crc32_step(state: Int, byte: Int) -> Int {
+    var crc = state ^ (byte & 0xFF);
+    var k = 0;
+    while (k < 8) {
+        if ((crc & 1) != 0) {
+            crc = (crc >> 1) ^ 0xEDB88320;
+        } else {
+            crc = crc >> 1;
         }
+        k += 1;
+    }
+    return crc;
+}
+
+/// 计算字节数组的 CRC-32 校验值（0..0xFFFFFFFF）。
+pub fn crc32(data: &[UInt8]) -> Int {
+    var crc = 0xFFFFFFFF;
+    var i = 0;
+    while (i < data.len()) {
+        crc = crc32_step(crc, data[i] as Int);
         i += 1;
     }
     return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;

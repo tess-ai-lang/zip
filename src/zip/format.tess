@@ -32,7 +32,7 @@ pub struct ZipDirectory {
 }
 
 /// 从文件尾部向前查找 EOCD（优先注释长度精确匹配者）；未找到返回 -1。
-pub fn find_eocd(bytes: [UInt8]) -> Int {
+pub fn find_eocd(bytes: &[UInt8]) -> Int {
     let eocd_sig: Int = zip::SIGNATURE_EOCD;
     let len = bytes.len();
     if (len < 22) {
@@ -60,8 +60,9 @@ pub fn find_eocd(bytes: [UInt8]) -> Int {
     return fallback;
 }
 
-/// 解析归档的中央目录（兼容 ZIP64 与数据描述符，以中央目录记录的尺寸为准）。
-pub fn read_archive_directory(bytes: [UInt8]) -> Result<ZipDirectory, Error> {
+/// 解析归档的中央目录并写入调用方提供的目录结构（兼容 ZIP64 与数据描述符，以中央目录记录的尺寸为准）。
+/// 写入调用方结构可避免 Result<ZipDirectory> 返回值中的条目数组/名称被运行期保留不回收。
+pub fn read_archive_directory_into(bytes: &[UInt8], dir: &var ZipDirectory) -> Result<Unit, Error> {
     let len = bytes.len();
     let limit16: Int = zip::LIMIT_16;
     let limit32: Int = zip::LIMIT_32;
@@ -120,7 +121,6 @@ pub fn read_archive_directory(bytes: [UInt8]) -> Result<ZipDirectory, Error> {
     if (cd_offset + cd_size > len) {
         return err(zip::invalid_archive_err("central directory is out of range"));
     }
-    var entries: [ZipEntry] = [];
     var cursor = cd_offset;
     let cd_end = cd_offset + cd_size;
     var index = 0;
@@ -218,10 +218,10 @@ pub fn read_archive_directory(bytes: [UInt8]) -> Result<ZipDirectory, Error> {
         if (local_offset + 30 > len) {
             return err(zip::invalid_archive_err("local header offset out of range"));
         }
-        let name = zip::bytes_to_string(name_bytes);
-        let is_dir = zip::name_is_dir(name_bytes);
+        let name = zip::bytes_to_string(&name_bytes);
+        let is_dir = zip::name_is_dir(&name_bytes);
         let is_sym = zip::is_symlink_attrs(version_made_by, ext_attrs);
-        entries.push(ZipEntry {
+        dir.entries.push(ZipEntry {
             name_bytes: name_bytes,
             name: name,
             method: method,
@@ -240,16 +240,26 @@ pub fn read_archive_directory(bytes: [UInt8]) -> Result<ZipDirectory, Error> {
         cursor = record_end;
         index += 1;
     }
-    return ok(ZipDirectory {
-        entries: entries,
-        cd_offset: cd_offset,
-        cd_size: cd_size,
-        is_zip64: is_zip64
-    });
+    dir.cd_offset = cd_offset;
+    dir.cd_size = cd_size;
+    dir.is_zip64 = is_zip64;
+    return ok(());
 }
 
-/// 读取并解压单个条目的内容，校验压缩方法、长度与 CRC-32。
-pub fn read_entry_data(bytes: [UInt8], entry: ZipEntry) -> Result<[UInt8], Error> {
+/// 解析归档的中央目录（兼容 ZIP64 与数据描述符，以中央目录记录的尺寸为准）。
+pub fn read_archive_directory(bytes: &[UInt8]) -> Result<ZipDirectory, Error> {
+    var dir: ZipDirectory = ZipDirectory {
+        entries: [],
+        cd_offset: 0,
+        cd_size: 0,
+        is_zip64: false
+    };
+    read_archive_directory_into(bytes, &var dir)?;
+    return ok(dir);
+}
+
+/// 读取并解压单个条目的内容到调用方提供的缓冲，校验压缩方法、长度与 CRC-32。
+pub fn read_entry_data_into(bytes: &[UInt8], entry: &ZipEntry, out: &var [UInt8]) -> Result<Unit, Error> {
     if (entry.is_dir) {
         return err(zip::invalid_argument_err("entry is a directory: " + entry.name));
     }
@@ -280,36 +290,56 @@ pub fn read_entry_data(bytes: [UInt8], entry: ZipEntry) -> Result<[UInt8], Error
     if (data_start < 0 || data_start + entry.compressed_size > len) {
         return err(zip::invalid_archive_err("entry data out of range: " + entry.name));
     }
-    let compressed = zip::slice_bytes(bytes, data_start, data_start + entry.compressed_size);
-    var out: [UInt8] = [];
+    var crc_state = 0xFFFFFFFF;
     if (entry.method == method_store) {
         if (entry.compressed_size != entry.uncompressed_size) {
             return err(zip::corrupt_data_err("stored entry size mismatch: " + entry.name));
         }
-        out = compressed;
+        var si = 0;
+        while (si < entry.compressed_size) {
+            let b = bytes[data_start + si];
+            out.push(b);
+            crc_state = crc::crc32_step(crc_state, b as Int);
+            si += 1;
+        }
     } else {
-        match (inflate::inflate(compressed, entry.uncompressed_size)) {
-            case ok(inflated) => {
+        let compressed = zip::slice_bytes(bytes, data_start, data_start + entry.compressed_size);
+        var inflated: [UInt8] = [];
+        match (inflate::inflate_into(&compressed, entry.uncompressed_size, &var inflated)) {
+            case ok(_) => {
                 if (inflated.len() != entry.uncompressed_size) {
                     return err(zip::corrupt_data_err("uncompressed size mismatch: " + entry.name));
                 }
-                out = inflated;
+                var ii = 0;
+                while (ii < inflated.len()) {
+                    let b = inflated[ii];
+                    out.push(b);
+                    crc_state = crc::crc32_step(crc_state, b as Int);
+                    ii += 1;
+                }
             }
             case err(e) => {
                 return err(Error::new(e.message + " [" + entry.name + "]"));
             }
         }
     }
-    let actual_crc = crc::crc32(out);
+    let actual_crc = (crc_state ^ 0xFFFFFFFF) & 0xFFFFFFFF;
     let expected_crc = entry.crc32 & 0xFFFFFFFF;
     if (actual_crc != expected_crc) {
         return err(zip::crc_mismatch_err("crc32 mismatch: " + entry.name));
     }
+    return ok(());
+}
+
+/// 读取并解压单个条目的内容，校验压缩方法、长度与 CRC-32。
+pub fn read_entry_data(bytes: &[UInt8], entry: &ZipEntry) -> Result<[UInt8], Error> {
+    var out: [UInt8] = [];
+    read_entry_data_into(bytes, entry, &var out)?;
     return ok(out);
 }
 
 /// 追加一个本地文件头记录（不含压缩数据本体）。
-pub fn append_local_record(out: &var [UInt8], name_bytes: [UInt8], flags: Int, method: Int, crc_val: Int, csize: Int, usize: Int, dos_time: Int, dos_date: Int, use64_sizes: Bool) -> Unit {
+pub fn append_local_record(out: &var [UInt8], name_bytes: &[UInt8], flags: Int, method: Int, crc_val: Int, csize: Int, usize: Int, dos_time: Int, dos_date: Int, use64_sizes: Bool) -> Unit {
     let local_sig: Int = zip::SIGNATURE_LOCAL;
     let ver20: Int = zip::VERSION_STANDARD;
     let ver64: Int = zip::VERSION_ZIP64;
@@ -333,7 +363,8 @@ pub fn append_local_record(out: &var [UInt8], name_bytes: [UInt8], flags: Int, m
         zip::push_u32_le(out, csize);
         zip::push_u32_le(out, usize);
     }
-    zip::push_u16_le(out, name_bytes.len());
+    let name_len = name_bytes.len();
+    zip::push_u16_le(out, name_len);
     if (use64_sizes) {
         zip::push_u16_le(out, 20);
     } else {
@@ -350,7 +381,7 @@ pub fn append_local_record(out: &var [UInt8], name_bytes: [UInt8], flags: Int, m
 }
 
 /// 追加一个中央目录记录。
-pub fn append_central_record(out: &var [UInt8], entry: ZipEntry, force_zip64: Bool) -> Unit {
+pub fn append_central_record(out: &var [UInt8], entry: &ZipEntry, force_zip64: Bool) -> Unit {
     let central_sig: Int = zip::SIGNATURE_CENTRAL;
     let limit32: Int = zip::LIMIT_32;
     let extra_id: Int = zip::EXTRA_ID_ZIP64;
@@ -370,6 +401,7 @@ pub fn append_central_record(out: &var [UInt8], entry: ZipEntry, force_zip64: Bo
     }
     let name = entry.name_bytes;
     zip::push_u32_le(out, central_sig);
+    let name_len = name.len();
     if (extra_len > 0) {
         zip::push_u16_le(out, ver64);
     } else {
@@ -392,7 +424,7 @@ pub fn append_central_record(out: &var [UInt8], entry: ZipEntry, force_zip64: Bo
         zip::push_u32_le(out, entry.compressed_size);
         zip::push_u32_le(out, entry.uncompressed_size);
     }
-    zip::push_u16_le(out, name.len());
+    zip::push_u16_le(out, name_len);
     zip::push_u16_le(out, extra_len);
     zip::push_u16_le(out, 0);
     zip::push_u16_le(out, 0);
@@ -403,7 +435,7 @@ pub fn append_central_record(out: &var [UInt8], entry: ZipEntry, force_zip64: Bo
     } else {
         zip::push_u32_le(out, entry.local_offset);
     }
-    zip::push_bytes(out, name);
+    zip::push_bytes(out, &name);
     if (extra_len > 0) {
         zip::push_u16_le(out, extra_id);
         zip::push_u16_le(out, extra_len - 4);

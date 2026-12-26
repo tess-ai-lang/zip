@@ -54,7 +54,7 @@ pub fn make_dir(dir_path: String) -> Result<Unit, Error> {
     if (dir_path.len() == 0) {
         return err(zip::invalid_argument_err("directory path is empty"));
     }
-    let units = zip::utf8_to_utf16_units(dir_path);
+    let units = zip::utf8_to_utf16_units(&dir_path);
     let bytes = (units.len() + 1) * 2;
     let buffer = alloc_zero(bytes);
     if (buffer == 0) {
@@ -95,7 +95,7 @@ fn read_find_name(find_data: Int) -> String {
         units.push(unit);
         i += 1;
     }
-    return zip::utf16_units_to_string(units);
+    return zip::utf16_units_to_string(&units);
 }
 
 /// 列出目录条目名（不含 "." 与 ".."，按字节序升序）；使用 FindFirstFileW 独立上下文。
@@ -103,7 +103,7 @@ pub fn list_dir(dir_path: String) -> Result<[String], Error> {
     if (dir_path.len() == 0) {
         return err(zip::invalid_argument_err("directory path is empty"));
     }
-    let units = zip::utf8_to_utf16_units(dir_path);
+    let units = zip::utf8_to_utf16_units(&dir_path);
     var pattern = units;
     pattern.push(92);
     pattern.push(42);
@@ -166,5 +166,5 @@ pub fn list_dir(dir_path: String) -> Result<[String], Error> {
     if (failed != 0 && failed != ERROR_NO_MORE_FILES) {
         return err(zip::io_error_err("list directory failed (win32 error " + failed.to_string() + "): " + dir_path));
     }
-    return ok(zip::sort_strings(names));
+    return ok(zip::sort_strings(&names));
 }

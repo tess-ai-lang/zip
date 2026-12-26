@@ -24,26 +24,42 @@ pub fn builder_new(force_zip64: Bool) -> ArchiveBuilder {
     };
 }
 
-/// 由已有归档字节创建构建器（保留数据区前缀与条目元数据）；空字节视为空归档。
-pub fn builder_from_bytes(existing: [UInt8], force_zip64: Bool) -> Result<ArchiveBuilder, Error> {
+/// 由已有归档字节填充构建器（保留数据区前缀与条目元数据）；空字节视为空归档。
+pub fn builder_from_bytes_into(existing: &[UInt8], force_zip64: Bool, builder: &var ArchiveBuilder) -> Result<Unit, Error> {
+    builder.force_zip64 = force_zip64;
     if (existing.len() == 0) {
-        return ok(builder_new(force_zip64));
+        return ok(());
     }
-    let dir = fmt::read_archive_directory(existing)?;
+    var dir: fmt::ZipDirectory = fmt::ZipDirectory {
+        entries: [],
+        cd_offset: 0,
+        cd_size: 0,
+        is_zip64: false
+    };
+    fmt::read_archive_directory_into(existing, &var dir)?;
     let prefix = zip::slice_bytes(existing, 0, dir.cd_offset);
-    let entries = dir.entries;
-    return ok(ArchiveBuilder {
-        data: prefix,
-        entries: entries,
-        force_zip64: force_zip64
-    });
+    zip::push_bytes(&var builder.data, &prefix);
+    var i = 0;
+    while (i < dir.entries.len()) {
+        builder.entries.push(dir.entries[i]);
+        i += 1;
+    }
+    return ok(());
+}
+
+/// 由已有归档字节创建构建器（保留数据区前缀与条目元数据）；空字节视为空归档。
+pub fn builder_from_bytes(existing: &[UInt8], force_zip64: Bool) -> Result<ArchiveBuilder, Error> {
+    var builder = builder_new(force_zip64);
+    builder_from_bytes_into(existing, force_zip64, &var builder)?;
+    return ok(builder);
 }
 
 /// 按名称字节查找条目下标；未找到返回 -1。
-pub fn builder_find(builder: &var ArchiveBuilder, name_bytes: [UInt8]) -> Int {
+pub fn builder_find(builder: &var ArchiveBuilder, name_bytes: &[UInt8]) -> Int {
     var i = 0;
     while (i < builder.entries.len()) {
-        if (zip::bytes_equal(builder.entries[i].name_bytes, name_bytes)) {
+        let existing_name = builder.entries[i].name_bytes;
+        if (zip::bytes_equal(&existing_name, name_bytes)) {
             return i;
         }
         i += 1;
@@ -53,7 +69,7 @@ pub fn builder_find(builder: &var ArchiveBuilder, name_bytes: [UInt8]) -> Int {
 
 /// 预先校验条目名称并返回规范化路径（含末尾 '/' 的目录名）。
 pub fn normalized_entry_name(name: String, is_dir: Bool) -> Result<String, Error> {
-    let normalized = zip::normalize_entry_text(name)?;
+    let normalized = zip::normalize_entry_text(&name)?;
     if (is_dir) {
         return ok(normalized + "/");
     }
@@ -61,10 +77,10 @@ pub fn normalized_entry_name(name: String, is_dir: Bool) -> Result<String, Error
 }
 
 /// 向构建器追加一个条目（名称校验、重名拒绝、压缩方法选择、本地记录写入）。
-pub fn builder_add(builder: &var ArchiveBuilder, name: String, content: [UInt8], compress: Bool, level: Int, is_dir: Bool) -> Result<Unit, Error> {
+pub fn builder_add(builder: &var ArchiveBuilder, name: String, content: &[UInt8], compress: Bool, level: Int, is_dir: Bool) -> Result<Unit, Error> {
     let stored_name = normalized_entry_name(name, is_dir)?;
-    let name_bytes = zip::string_to_bytes(stored_name);
-    if (builder_find(builder, name_bytes) >= 0) {
+    let name_bytes = zip::string_to_bytes(&stored_name);
+    if (builder_find(builder, &name_bytes) >= 0) {
         return err(zip::invalid_argument_err("entry already exists: " + stored_name));
     }
     if (is_dir && content.len() > 0) {
@@ -76,20 +92,25 @@ pub fn builder_add(builder: &var ArchiveBuilder, name: String, content: [UInt8],
     let flag_utf8: Int = zip::FLAG_UTF8;
     let dos_dir: Int = zip::DOS_DIR_ATTR;
     var method = method_store;
-    var stored = content;
+    var compressed_data: [UInt8] = [];
+    var use_compressed = false;
     if (compress && !is_dir && content.len() > 0) {
         let compressed = deflate::deflate(content, level);
         if (compressed.len() < content.len()) {
-            stored = compressed;
+            compressed_data = compressed;
+            use_compressed = true;
             method = method_deflate;
         }
     }
     let crc_val = crc::crc32(content);
     let usize = content.len();
-    let csize = stored.len();
+    var csize = usize;
+    if (use_compressed) {
+        csize = compressed_data.len();
+    }
     let local_offset = builder.data.len();
     var flags = 0;
-    if (zip::has_non_ascii(name_bytes)) {
+    if (zip::has_non_ascii(&name_bytes)) {
         flags = flag_utf8;
     }
     let dos_time: Int = zip::DOS_TIME_DEFAULT;
@@ -99,8 +120,12 @@ pub fn builder_add(builder: &var ArchiveBuilder, name: String, content: [UInt8],
         ext_attrs = dos_dir;
     }
     let use64_sizes = builder.force_zip64 || usize >= limit32 || csize >= limit32;
-    fmt::append_local_record(&var builder.data, name_bytes, flags, method, crc_val, csize, usize, dos_time, dos_date, use64_sizes);
-    zip::push_bytes(&var builder.data, stored);
+    fmt::append_local_record(&var builder.data, &name_bytes, flags, method, crc_val, csize, usize, dos_time, dos_date, use64_sizes);
+    if (use_compressed) {
+        zip::push_bytes(&var builder.data, &compressed_data);
+    } else {
+        zip::push_bytes(&var builder.data, content);
+    }
     let entry = fmt::ZipEntry {
         name_bytes: name_bytes,
         name: stored_name,
@@ -127,7 +152,8 @@ pub fn builder_finish(builder: &ArchiveBuilder) -> [UInt8] {
     let cd_offset = out.len();
     var i = 0;
     while (i < builder.entries.len()) {
-        fmt::append_central_record(&var out, builder.entries[i], builder.force_zip64);
+        let e = builder.entries[i];
+        fmt::append_central_record(&var out, &e, builder.force_zip64);
         i += 1;
     }
     let cd_size = out.len() - cd_offset;
@@ -142,88 +168,114 @@ pub fn build_empty_archive() -> [UInt8] {
     return out;
 }
 
+/// 解析归档目录并写入调用方提供的目录结构（兼容 ZIP64 与数据描述符）。
+pub fn parse_directory_into(bytes: &[UInt8], dir: &var fmt::ZipDirectory) -> Result<Unit, Error> {
+    return fmt::read_archive_directory_into(bytes, dir);
+}
+
 /// 解析归档目录（兼容 ZIP64 与数据描述符）。
-pub fn parse_directory(bytes: [UInt8]) -> Result<fmt::ZipDirectory, Error> {
+pub fn parse_directory(bytes: &[UInt8]) -> Result<fmt::ZipDirectory, Error> {
     return fmt::read_archive_directory(bytes);
 }
 
-fn normalize_for_lookup(bytes: [UInt8]) -> String {
-    match (zip::normalize_entry_name(bytes)) {
-        case ok(value) => {
-            return value;
-        }
-        case err(_) => {
-            return "";
-        }
-    }
-    return "";
-}
-
 /// 按规范化名称（相对路径，'/' 分隔）查找条目下标；未找到返回 -1。
-pub fn find_entry_index(entries: [fmt::ZipEntry], normalized: String) -> Int {
+pub fn find_entry_index(entries: &[fmt::ZipEntry], normalized: &String) -> Int {
     let target_bytes = zip::string_to_bytes(normalized);
     var i = 0;
     while (i < entries.len()) {
-        if (zip::bytes_equal(entries[i].name_bytes, target_bytes)) {
+        let entry_name = entries[i].name_bytes;
+        if (zip::bytes_equal(&entry_name, &target_bytes)) {
             return i;
         }
-        let entry_norm = normalize_for_lookup(entries[i].name_bytes);
-        if (entry_norm == normalized) {
-            return i;
+        var entry_norm: [UInt8] = [];
+        match (zip::normalize_entry_name_into(&entry_name, &var entry_norm)) {
+            case ok(_) => {
+                if (zip::bytes_equal(&entry_norm, &target_bytes)) {
+                    return i;
+                }
+            }
+            case err(_) => {}
         }
         i += 1;
     }
     return -1;
 }
 
-/// 读取并解压归档中的指定条目（已规范化名称）；校验名称安全、拒绝符号链接与目录。
-pub fn read_entry_by_name(bytes: [UInt8], normalized_name: String) -> Result<[UInt8], Error> {
-    let dir = fmt::read_archive_directory(bytes)?;
-    let index = find_entry_index(dir.entries, normalized_name);
+/// 读取并解压归档中的指定条目到调用方提供的缓冲（已规范化名称）；校验名称安全、拒绝符号链接与目录。
+pub fn read_entry_by_name_into(bytes: &[UInt8], normalized_name: String, out: &var [UInt8]) -> Result<Unit, Error> {
+    var dir: fmt::ZipDirectory = fmt::ZipDirectory {
+        entries: [],
+        cd_offset: 0,
+        cd_size: 0,
+        is_zip64: false
+    };
+    fmt::read_archive_directory_into(bytes, &var dir)?;
+    let entries = dir.entries;
+    let index = find_entry_index(&entries, &normalized_name);
     if (index < 0) {
         return err(zip::not_found_err("entry not found: " + normalized_name));
     }
-    let entry = dir.entries[index];
+    let entry = entries[index];
     if (entry.is_symlink) {
         return err(zip::unsafe_path_err("symbolic link entry: " + entry.name));
     }
     if (entry.is_dir) {
         return err(zip::invalid_argument_err("entry is a directory: " + normalized_name));
     }
-    let safe_name = zip::normalize_entry_name(entry.name_bytes)?;
+    let entry_name_bytes = entry.name_bytes;
+    let safe_name = zip::normalize_entry_name(&entry_name_bytes)?;
     if (safe_name.len() == 0) {
         return err(zip::unsafe_path_err("invalid entry name: " + entry.name));
     }
-    return fmt::read_entry_data(bytes, entry);
+    return fmt::read_entry_data_into(bytes, &entry, out);
+}
+
+/// 读取并解压归档中的指定条目（已规范化名称）；校验名称安全、拒绝符号链接与目录。
+pub fn read_entry_by_name(bytes: &[UInt8], normalized_name: String) -> Result<[UInt8], Error> {
+    var out: [UInt8] = [];
+    read_entry_by_name_into(bytes, normalized_name, &var out)?;
+    return ok(out);
+}
+
+fn push_json_entry(out: &var [UInt8], e: &fmt::ZipEntry) -> Unit {
+    let name_bytes = e.name_bytes;
+    zip::push_utf8_bytes(out, "{\"name\":\"");
+    zip::append_json_escaped_bytes(out, &name_bytes);
+    zip::push_utf8_bytes(out, "\",\"method\":");
+    zip::push_int_dec(out, e.method);
+    zip::push_utf8_bytes(out, ",\"size\":");
+    zip::push_int_dec(out, e.uncompressed_size);
+    zip::push_utf8_bytes(out, ",\"compressed_size\":");
+    zip::push_int_dec(out, e.compressed_size);
+    zip::push_utf8_bytes(out, ",\"crc32\":");
+    zip::push_int_dec(out, e.crc32);
+    if (e.is_dir) {
+        zip::push_utf8_bytes(out, ",\"is_dir\":true}");
+    } else {
+        zip::push_utf8_bytes(out, ",\"is_dir\":false}");
+    }
+    return;
 }
 
 /// 生成条目清单 JSON 数组（字段：name/method/size/compressed_size/crc32/is_dir）。
-pub fn entries_to_json(entries: [fmt::ZipEntry]) -> String {
-    var out = "[";
+pub fn entries_to_json(entries: &[fmt::ZipEntry]) -> String {
+    var out: [UInt8] = [];
+    out.push(91u8);
     var i = 0;
     while (i < entries.len()) {
         if (i > 0) {
-            out = out + ",";
+            out.push(44u8);
         }
         let e = entries[i];
-        out = out + "{\"name\":\"" + zip::json_escape_bytes(e.name_bytes) + "\"";
-        out = out + ",\"method\":" + e.method.to_string();
-        out = out + ",\"size\":" + e.uncompressed_size.to_string();
-        out = out + ",\"compressed_size\":" + e.compressed_size.to_string();
-        out = out + ",\"crc32\":" + e.crc32.to_string();
-        if (e.is_dir) {
-            out = out + ",\"is_dir\":true}";
-        } else {
-            out = out + ",\"is_dir\":false}";
-        }
+        push_json_entry(&var out, &e);
         i += 1;
     }
-    out = out + "]";
-    return out;
+    out.push(93u8);
+    return zip::bytes_to_string(&out);
 }
 
 /// 向已有归档字节追加一个条目并返回新归档字节（便于纯逻辑层测试）。
-pub fn add_entry(existing: [UInt8], name: String, content: [UInt8], compress: Bool, level: Int, is_dir: Bool, force_zip64: Bool) -> Result<[UInt8], Error> {
+pub fn add_entry(existing: &[UInt8], name: String, content: &[UInt8], compress: Bool, level: Int, is_dir: Bool, force_zip64: Bool) -> Result<[UInt8], Error> {
     var builder = builder_from_bytes(existing, force_zip64)?;
     builder_add(&var builder, name, content, compress, level, is_dir)?;
     return ok(builder_finish(&builder));

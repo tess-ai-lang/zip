@@ -24,13 +24,13 @@ examples/
   build.ps1                 构建脚本：校验清单引用的 .tlb 后编译为独立可执行文件
   src/main.tess             单入口示例宿主（子命令切换）
   README.md                 本说明
-  libs/tess.zip.0.1.0.tlb   插件专用库（按宿主平台构建；不纳入 Git，需先生成）
+  libs/tess.zip.0.1.1.tlb   插件专用库（按宿主平台构建；不纳入 Git，需先生成）
   dist/                     构建产物目录（不纳入 Git）
 ```
 
 ## 准备 `.tlb`
 
-`tess.toml` 中 `[plugins.tess_zip]` 引用 `libs/tess.zip.0.1.0.tlb`（tessc 要求 `tlb` 路径相对清单目录且不得含 `..`）。
+`tess.toml` 中 `[plugins.tess_zip]` 引用 `libs/tess.zip.0.1.1.tlb`（tessc 要求 `tlb` 路径相对清单目录且不得含 `..`）。
 在仓库根目录执行打包脚本，将产物直接输出到 `examples/libs`：
 
 ```powershell
@@ -41,7 +41,7 @@ powershell -File build.ps1 -OutputDir examples/libs
 pwsh -File build.ps1 -Platform posix -OutputDir examples/libs
 ```
 
-> 也可以直接把仓库根目录 `dist/tess.zip.0.1.0.tlb` 复制到 `examples/libs/`（须与宿主平台一致）。
+> 也可以直接把仓库根目录 `dist/tess.zip.0.1.1.tlb` 复制到 `examples/libs/`（须与宿主平台一致）。
 
 ## 构建可执行文件
 
@@ -77,7 +77,7 @@ tessc run src/main.tess -- demo
 `demo` 在相对 `output/zip_examples_demo/`（不纳入 Git）下创建自检目录与归档并在结束时删除临时根级归档；预期输出（`win-x64` 构建）：
 
 ```text
-package : tess.zip 0.1.0
+package : tess.zip 0.1.1
 platform: win-x64
 entries: 2
 list: [{"name":"docs/hello.txt","method":0,"size":27,"compressed_size":27,"crc32":3940783841,"is_dir":false},{"name":"docs/repeat.txt","method":8,"size":680,"compressed_size":25,"crc32":1563359987,"is_dir":false}]

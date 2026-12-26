@@ -51,7 +51,7 @@ pub fn make_dir(dir_path: String) -> Result<Unit, Error> {
     if (dir_path.len() == 0) {
         return err(zip::invalid_argument_err("directory path is empty"));
     }
-    let bytes = zip::string_to_bytes(dir_path);
+    let bytes = zip::string_to_bytes(&dir_path);
     let length = bytes.len();
     let buffer = alloc_zero(length + 1);
     if (buffer == 0) {
@@ -109,7 +109,7 @@ fn read_dirent_name(entry: Int) -> String {
         bytes.push(b as UInt8);
         i += 1;
     }
-    return zip::bytes_to_string(bytes);
+    return zip::bytes_to_string(&bytes);
 }
 
 /// 列出目录条目名（不含 "." 与 ".."，按字节序升序）；使用 opendir/readdir。
@@ -117,7 +117,7 @@ pub fn list_dir(dir_path: String) -> Result<[String], Error> {
     if (dir_path.len() == 0) {
         return err(zip::invalid_argument_err("directory path is empty"));
     }
-    let path_bytes = zip::string_to_bytes(dir_path);
+    let path_bytes = zip::string_to_bytes(&dir_path);
     let path_ptr = alloc_zero(path_bytes.len() + 1);
     if (path_ptr == 0) {
         return err(zip::io_error_err("out of memory listing directory: " + dir_path));
@@ -163,5 +163,5 @@ pub fn list_dir(dir_path: String) -> Result<[String], Error> {
     unsafe {
         closedir(dir_ptr);
     };
-    return ok(zip::sort_strings(names));
+    return ok(zip::sort_strings(&names));
 }

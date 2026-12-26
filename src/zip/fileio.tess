@@ -20,14 +20,17 @@ pub struct WalkResult {
     pub dirs: [String],
 }
 
-/// 读取整个文件为字节数组（通过 read_text 保留任意字节）。
-pub fn read_file_bytes(file_path: String) -> Result<[UInt8], Error> {
+/// 读取整个文件并追加到调用方提供的字节缓冲（通过 read_text 保留任意字节）。
+/// 写入调用方缓冲可避免 Result<[UInt8]> 返回值被运行期保守保留。
+pub fn read_file_into(file_path: String, out: &var [UInt8]) -> Result<Unit, Error> {
     if (file_path.len() == 0) {
         return err(zip::invalid_argument_err("file path is empty"));
     }
     match (fs::read_text(file_path)) {
         case ok(text) => {
-            return ok(zip::string_to_bytes(text));
+            let bytes = zip::string_to_bytes(&text);
+            zip::push_bytes(out, &bytes);
+            return ok(());
         }
         case err(e) => {
             return err(zip::io_error_err("read file failed: " + file_path + ": " + e.message));
@@ -36,12 +39,20 @@ pub fn read_file_bytes(file_path: String) -> Result<[UInt8], Error> {
     return err(zip::io_error_err("read file failed: " + file_path));
 }
 
+/// 读取整个文件为字节数组（通过 read_text 保留任意字节）。
+pub fn read_file_bytes(file_path: String) -> Result<[UInt8], Error> {
+    var out: [UInt8] = [];
+    read_file_into(file_path, &var out)?;
+    return ok(out);
+}
+
 /// 写入整个文件（覆盖已存在文件）。
-pub fn write_file_bytes(file_path: String, data: [UInt8]) -> Result<Unit, Error> {
+pub fn write_file_bytes(file_path: String, data: &[UInt8]) -> Result<Unit, Error> {
     if (file_path.len() == 0) {
         return err(zip::invalid_argument_err("file path is empty"));
     }
-    match (fs::write_bytes(file_path, data)) {
+    let owned = zip::slice_bytes(data, 0, data.len());
+    match (fs::write_bytes(file_path, owned)) {
         case ok(_) => {
             return ok(());
         }
@@ -131,7 +142,7 @@ pub fn ensure_dir(dir_path: String) -> Result<Unit, Error> {
 }
 
 /// 写入文件并自动创建缺失的父目录。
-pub fn write_file_with_parents(file_path: String, data: [UInt8]) -> Result<Unit, Error> {
+pub fn write_file_with_parents(file_path: String, data: &[UInt8]) -> Result<Unit, Error> {
     if (file_path.len() == 0) {
         return err(zip::invalid_argument_err("file path is empty"));
     }
@@ -142,6 +153,13 @@ pub fn write_file_with_parents(file_path: String, data: [UInt8]) -> Result<Unit,
     return write_file_bytes(file_path, data);
 }
 
+fn join_rel(rel_prefix: String, name: String) -> String {
+    if (rel_prefix.len() == 0) {
+        return name;
+    }
+    return rel_prefix + "/" + name;
+}
+
 fn walk_into(current_dir: String, rel_prefix: String, files: &var [FileItem], dirs: &var [String]) -> Result<Unit, Error> {
     let names = list_dir_names(current_dir)?;
     var i = 0;
@@ -149,10 +167,7 @@ fn walk_into(current_dir: String, rel_prefix: String, files: &var [FileItem], di
         let name = names[i];
         if (name != "." && name != "..") {
             let full = path::join(current_dir, name);
-            var rel = name;
-            if (rel_prefix.len() > 0) {
-                rel = rel_prefix + "/" + name;
-            }
+            let rel = join_rel(rel_prefix, name);
             if (fs::is_dir(full)) {
                 dirs.push(rel);
                 walk_into(full, rel, files, dirs)?;

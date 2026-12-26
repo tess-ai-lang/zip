@@ -168,10 +168,19 @@ pub fn unsafe_path_err(detail: String) -> Error {
 
 /// 错误消息是否属于指定类别（`{kind}: {detail}` 前缀匹配）。
 pub fn is_error_kind(message: String, kind: String) -> Bool {
-    if (kind.len() == 0) {
+    let klen = kind.len();
+    if (klen == 0) {
         return false;
     }
-    return message.starts_with(kind + ": ");
+    if (message.len() < klen + 2) {
+        return false;
+    }
+    if (!message.starts_with(kind)) {
+        return false;
+    }
+    let colon = string::byte_at(message, klen);
+    let space = string::byte_at(message, klen + 1);
+    return colon == 58 && space == 32;
 }
 
 pub fn is_invalid_argument(message: String) -> Bool {
@@ -265,20 +274,62 @@ pub fn store_i64_at(ptr: Int, offset: Int, value: Int) -> Unit {
 // ---- 字符串与字节转换 ----
 
 /// 将 Tess 字符串按其字节展开为字节数组（保留任意二进制字节）。
-pub fn string_to_bytes(text: String) -> [UInt8] {
+pub fn string_to_bytes(text: &String) -> [UInt8] {
+    let body = text.to_string();
     var out: [UInt8] = [];
+    let n = body.len();
+    var i = 0;
+    while (i < n) {
+        out.push((string::byte_at(body, i) & 0xFF) as UInt8);
+        i += 1;
+    }
+    return out;
+}
+
+/// 追加整数（含负号）的十进制 ASCII 文本到字节缓冲。
+pub fn push_int_dec(out: &var [UInt8], value: Int) -> Unit {
+    if (value == 0) {
+        out.push(48u8);
+        return;
+    }
+    if (value < 0) {
+        out.push(45u8);
+    }
+    var digits: [UInt8] = [];
+    var v = value;
+    while (v != 0) {
+        var d = v % 10;
+        if (d < 0) {
+            d = 0 - d;
+        }
+        digits.push((48 + d) as UInt8);
+        v = v / 10;
+    }
+    var i = digits.len() - 1;
+    while (i >= 0) {
+        out.push(digits[i]);
+        i -= 1;
+    }
+    return;
+}
+
+/// 追加字符串的原始字节到字节缓冲（不分配中间数组）。
+pub fn push_utf8_bytes(out: &var [UInt8], text: String) -> Unit {
     let n = text.len();
     var i = 0;
     while (i < n) {
         out.push((string::byte_at(text, i) & 0xFF) as UInt8);
         i += 1;
     }
-    return out;
+    return;
 }
 
 /// 将字节数组按 UTF-8 解码为字符串；非法字节序列替换为 U+FFFD。
-pub fn bytes_to_string(bytes: [UInt8]) -> String {
+/// 按 32 码点 chunk 聚合后再拼入结果串，减少 `+` 的整串拷贝次数与中间 String 数量。
+pub fn bytes_to_string(bytes: &[UInt8]) -> String {
     var out = "";
+    var chunk = "";
+    var chunk_len = 0;
     let n = bytes.len();
     var i = 0;
     while (i < n) {
@@ -324,19 +375,29 @@ pub fn bytes_to_string(bytes: [UInt8]) -> String {
         if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
             cp = 0xFFFD;
         }
-        out = out + format("{}", cp as Char);
+        chunk = chunk + format("{}", cp as Char);
+        chunk_len += 1;
+        if (chunk_len == 32) {
+            out = out + chunk;
+            chunk = "";
+            chunk_len = 0;
+        }
         i += need;
+    }
+    if (chunk_len > 0) {
+        out = out + chunk;
     }
     return out;
 }
 
 /// 将 Tess 字符串按 UTF-8 解码为 UTF-16 码元数组（供 Windows 宽字符 API 使用）。
-pub fn utf8_to_utf16_units(text: String) -> [Int] {
+pub fn utf8_to_utf16_units(text: &String) -> [Int] {
+    let body = text.to_string();
     var units: [Int] = [];
-    let n = text.len();
+    let n = body.len();
     var i = 0;
     while (i < n) {
-        let b0 = string::byte_at(text, i) & 0xFF;
+        let b0 = string::byte_at(body, i) & 0xFF;
         var need = 1;
         var cp = b0;
         if (b0 < 0x80) {
@@ -362,7 +423,7 @@ pub fn utf8_to_utf16_units(text: String) -> [Int] {
         if (valid && need > 1) {
             var k = 1;
             while (k < need) {
-                let bx = string::byte_at(text, i + k) & 0xFF;
+                let bx = string::byte_at(body, i + k) & 0xFF;
                 if ((bx & 0xC0) != 0x80) {
                     valid = false;
                     break;
@@ -410,7 +471,7 @@ fn push_utf8_cp(bytes: &var [UInt8], cp: Int) -> Unit {
 }
 
 /// 将 UTF-16 码元数组解码为 UTF-8 字符串（孤立代理项替换为 U+FFFD）。
-pub fn utf16_units_to_string(units: [Int]) -> String {
+pub fn utf16_units_to_string(units: &[Int]) -> String {
     var bytes: [UInt8] = [];
     var i = 0;
     while (i < units.len()) {
@@ -433,12 +494,17 @@ pub fn utf16_units_to_string(units: [Int]) -> String {
         push_utf8_cp(&var bytes, cp);
         i += 1;
     }
-    return bytes_to_string(bytes);
+    return bytes_to_string(&bytes);
 }
 
 /// 对字符串数组按字节序做稳定插入排序并返回新数组。
-pub fn sort_strings(items: [String]) -> [String] {
-    var out = items;
+pub fn sort_strings(items: &[String]) -> [String] {
+    var out: [String] = [];
+    var idx = 0;
+    while (idx < items.len()) {
+        out.push(items[idx]);
+        idx += 1;
+    }
     var i = 1;
     while (i < out.len()) {
         let key = out[i];
@@ -456,7 +522,7 @@ pub fn sort_strings(items: [String]) -> [String] {
 // ---- 字节数组工具 ----
 
 /// 比较两个字节数组是否逐字节相等。
-pub fn bytes_equal(left: [UInt8], right: [UInt8]) -> Bool {
+pub fn bytes_equal(left: &[UInt8], right: &[UInt8]) -> Bool {
     if (left.len() != right.len()) {
         return false;
     }
@@ -471,7 +537,7 @@ pub fn bytes_equal(left: [UInt8], right: [UInt8]) -> Bool {
 }
 
 /// 读取 16 位小端无符号整数；越界返回 -1。
-pub fn read_u16_le(bytes: [UInt8], offset: Int) -> Int {
+pub fn read_u16_le(bytes: &[UInt8], offset: Int) -> Int {
     if (offset < 0 || offset + 2 > bytes.len()) {
         return -1;
     }
@@ -479,7 +545,7 @@ pub fn read_u16_le(bytes: [UInt8], offset: Int) -> Int {
 }
 
 /// 读取 32 位小端无符号整数；越界返回 -1。
-pub fn read_u32_le(bytes: [UInt8], offset: Int) -> Int {
+pub fn read_u32_le(bytes: &[UInt8], offset: Int) -> Int {
     if (offset < 0 || offset + 4 > bytes.len()) {
         return -1;
     }
@@ -487,7 +553,7 @@ pub fn read_u32_le(bytes: [UInt8], offset: Int) -> Int {
 }
 
 /// 读取 64 位小端整数（文件大小等非负值）；越界返回 -1。
-pub fn read_u64_le(bytes: [UInt8], offset: Int) -> Int {
+pub fn read_u64_le(bytes: &[UInt8], offset: Int) -> Int {
     if (offset < 0 || offset + 8 > bytes.len()) {
         return -1;
     }
@@ -520,15 +586,17 @@ pub fn push_u64_le(out: &var [UInt8], value: Int) -> Unit {
 }
 
 /// 追加字节数组内容。
-pub fn push_bytes(out: &var [UInt8], data: [UInt8]) -> Unit {
-    for (b in data) {
-        out.push(b);
+pub fn push_bytes(out: &var [UInt8], data: &[UInt8]) -> Unit {
+    var i = 0;
+    while (i < data.len()) {
+        out.push(data[i]);
+        i += 1;
     }
     return;
 }
 
 /// 截取字节数组切片 [start, end)；越界自动收敛。
-pub fn slice_bytes(bytes: [UInt8], start: Int, end: Int) -> [UInt8] {
+pub fn slice_bytes(bytes: &[UInt8], start: Int, end: Int) -> [UInt8] {
     var out: [UInt8] = [];
     var from = start;
     var to = end;
@@ -547,7 +615,7 @@ pub fn slice_bytes(bytes: [UInt8], start: Int, end: Int) -> [UInt8] {
 }
 
 /// 字节数组是否包含非 ASCII 字节（>= 0x80）。
-pub fn has_non_ascii(bytes: [UInt8]) -> Bool {
+pub fn has_non_ascii(bytes: &[UInt8]) -> Bool {
     var i = 0;
     while (i < bytes.len()) {
         if ((bytes[i] as Int) >= 0x80) {
@@ -561,7 +629,7 @@ pub fn has_non_ascii(bytes: [UInt8]) -> Bool {
 // ---- 路径安全 ----
 
 /// 条目名是否以目录分隔符结尾（'/' 或 '\'）。
-pub fn name_is_dir(bytes: [UInt8]) -> Bool {
+pub fn name_is_dir(bytes: &[UInt8]) -> Bool {
     if (bytes.len() == 0) {
         return false;
     }
@@ -569,9 +637,17 @@ pub fn name_is_dir(bytes: [UInt8]) -> Bool {
     return last == 47 || last == 92;
 }
 
-/// 校验并规范化 ZIP 条目名：把 '\' 转成 '/'，拒绝绝对路径、':'、NUL、
-/// 含 `..` 的路径段；丢弃空段与 `.` 段。返回以 '/' 连接的相对路径。
-pub fn normalize_entry_name(bytes: [UInt8]) -> Result<String, Error> {
+fn is_dotdot_segment(bytes: &[UInt8], start: Int, end: Int) -> Bool {
+    return end - start == 2 && (bytes[start] as Int) == 46 && (bytes[start + 1] as Int) == 46;
+}
+
+fn is_dot_segment(bytes: &[UInt8], start: Int, end: Int) -> Bool {
+    return end - start == 1 && (bytes[start] as Int) == 46;
+}
+
+/// 校验并规范化 ZIP 条目名并把字节结果追加到调用方缓冲：把 '\' 转成 '/'，拒绝绝对路径、':'、NUL、
+/// 含 `..` 的路径段；丢弃空段与 `.` 段。返回以 '/' 连接的相对路径字节。
+pub fn normalize_entry_name_into(bytes: &[UInt8], out: &var [UInt8]) -> Result<Unit, Error> {
     if (bytes.len() == 0) {
         return err(invalid_argument_err("entry name is empty"));
     }
@@ -579,8 +655,9 @@ pub fn normalize_entry_name(bytes: [UInt8]) -> Result<String, Error> {
     if (first == 47 || first == 92) {
         return err(unsafe_path_err("entry path is absolute: " + bytes_to_string(bytes)));
     }
-    var segments: [String] = [];
-    var current: [UInt8] = [];
+    let start_len = out.len();
+    var seg_start = 0;
+    var segments = 0;
     var i = 0;
     while (i <= bytes.len()) {
         let at_end = i == bytes.len();
@@ -589,45 +666,48 @@ pub fn normalize_entry_name(bytes: [UInt8]) -> Result<String, Error> {
             b = bytes[i] as Int;
         }
         if (at_end || b == 47 || b == 92) {
-            if (current.len() > 0) {
-                let seg_name = bytes_to_string(current);
-                if (seg_name == "..") {
+            if (i > seg_start) {
+                if (is_dotdot_segment(bytes, seg_start, i)) {
                     return err(unsafe_path_err("entry path contains '..': " + bytes_to_string(bytes)));
                 }
-                if (seg_name != ".") {
-                    segments.push(seg_name);
+                if (!is_dot_segment(bytes, seg_start, i)) {
+                    if (out.len() > start_len) {
+                        out.push(47u8);
+                    }
+                    var k = seg_start;
+                    while (k < i) {
+                        out.push(bytes[k]);
+                        k += 1;
+                    }
+                    segments += 1;
                 }
-                let empty: [UInt8] = [];
-                current = empty;
             }
+            seg_start = i + 1;
         } else if (b == 0) {
             return err(unsafe_path_err("entry name contains NUL byte"));
         } else if (b == 58) {
             return err(unsafe_path_err("entry name contains ':': " + bytes_to_string(bytes)));
-        } else {
-            current.push(b as UInt8);
         }
         i += 1;
     }
-    if (segments.len() == 0) {
+    if (segments == 0) {
         return err(unsafe_path_err("entry path resolves to nothing: " + bytes_to_string(bytes)));
     }
-    var out = "";
-    var index = 0;
-    while (index < segments.len()) {
-        if (index > 0) {
-            out = out + "/";
-        }
-        out = out + segments[index];
-        index += 1;
-    }
-    return ok(out);
+    return ok(());
+}
+
+/// 校验并规范化 ZIP 条目名为字符串（把 '\' 转成 '/'，拒绝绝对路径、':'、NUL、
+/// 含 `..` 的路径段；丢弃空段与 `.` 段）。返回以 '/' 连接的相对路径。
+pub fn normalize_entry_name(bytes: &[UInt8]) -> Result<String, Error> {
+    var normalized: [UInt8] = [];
+    normalize_entry_name_into(bytes, &var normalized)?;
+    return ok(bytes_to_string(&normalized));
 }
 
 /// 由字符串形式条目名校验并规范化。
-pub fn normalize_entry_text(text: String) -> Result<String, Error> {
+pub fn normalize_entry_text(text: &String) -> Result<String, Error> {
     let bytes = string_to_bytes(text);
-    return normalize_entry_name(bytes);
+    return normalize_entry_name(&bytes);
 }
 
 /// 是否为符号链接条目（version made by 高字节为 Unix 且外部属性高 16 位模式为 0xA000）。
@@ -642,42 +722,57 @@ pub fn is_symlink_attrs(version_made_by: Int, external_attrs: Int) -> Bool {
 
 // ---- JSON 转义 ----
 
-fn hex_digit(value: Int) -> String {
-    let digits = "0123456789abcdef";
-    var v = value & 0x0F;
-    return string::byte_slice(digits, v, v + 1);
+fn push_json_hex_byte(out: &var [UInt8], value: Int) -> Unit {
+    let v = value & 0x0F;
+    if (v < 10) {
+        out.push((48 + v) as UInt8);
+    } else {
+        out.push((87 + v) as UInt8);
+    }
+    return;
 }
 
-/// 将字节（按 UTF-8 解码）转义为 JSON 字符串内容（不含两侧引号）。
-pub fn json_escape_bytes(bytes: [UInt8]) -> String {
-    var out = "";
+/// 将字节（按 UTF-8 解码）转义为 JSON 字符串内容并追加到字节缓冲（不含两侧引号）。
+pub fn append_json_escaped_bytes(out: &var [UInt8], bytes: &[UInt8]) -> Unit {
     let n = bytes.len();
     var i = 0;
     while (i < n) {
         let b0 = bytes[i] as Int;
         if (b0 == 34) {
-            out = out + "\\\"";
+            out.push(92u8);
+            out.push(34u8);
             i += 1;
         } else if (b0 == 92) {
-            out = out + "\\\\";
+            out.push(92u8);
+            out.push(92u8);
             i += 1;
         } else if (b0 == 8) {
-            out = out + "\\b";
+            out.push(92u8);
+            out.push(98u8);
             i += 1;
         } else if (b0 == 12) {
-            out = out + "\\f";
+            out.push(92u8);
+            out.push(102u8);
             i += 1;
         } else if (b0 == 10) {
-            out = out + "\\n";
+            out.push(92u8);
+            out.push(110u8);
             i += 1;
         } else if (b0 == 13) {
-            out = out + "\\r";
+            out.push(92u8);
+            out.push(114u8);
             i += 1;
         } else if (b0 == 9) {
-            out = out + "\\t";
+            out.push(92u8);
+            out.push(116u8);
             i += 1;
         } else if (b0 < 0x20) {
-            out = out + "\\u00" + hex_digit(b0 >> 4) + hex_digit(b0);
+            out.push(92u8);
+            out.push(117u8);
+            out.push(48u8);
+            out.push(48u8);
+            push_json_hex_byte(out, b0 >> 4);
+            push_json_hex_byte(out, b0);
             i += 1;
         } else {
             var need = 1;
@@ -721,9 +816,16 @@ pub fn json_escape_bytes(bytes: [UInt8]) -> String {
             if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
                 cp = 0xFFFD;
             }
-            out = out + format("{}", cp as Char);
+            push_utf8_cp(out, cp);
             i += need;
         }
     }
-    return out;
+    return;
+}
+
+/// 将字节（按 UTF-8 解码）转义为 JSON 字符串内容（不含两侧引号）。
+pub fn json_escape_bytes(bytes: &[UInt8]) -> String {
+    var out: [UInt8] = [];
+    append_json_escaped_bytes(&var out, bytes);
+    return bytes_to_string(&out);
 }

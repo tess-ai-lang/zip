@@ -1,6 +1,6 @@
 [package]
 name = "tess_zip"
-version = "0.1.0"
+version = "0.1.1"
 
 [lib]
 kind = "cdylib"
@@ -50,4 +50,4 @@ zip_crc32 = { symbol = "tess_zip_zip_crc32" }
 plugin-mode = "static"
 
 [plugins.tess_zip]
-tlb = "dist/tess.zip.0.1.0.tlb"
+tlb = "dist/tess.zip.0.1.1.tlb"

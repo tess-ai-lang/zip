@@ -155,7 +155,7 @@ fn main() -> Result<Unit, Error> {
     let n_missing = "missing.txt";
     // ---- 元数据 ----
     assert(expect_text(tess_zip::package_name(), "package_name") == "tess.zip", "package name");
-    assert(expect_text(tess_zip::package_version(), "package_version") == "0.1.0", "package version");
+    assert(expect_text(tess_zip::package_version(), "package_version") == "0.1.1", "package version");
     assert(expect_text(tess_zip::package_platform(), "package_platform") == "win-x64", "package platform");
 
     // ---- 错误判定（字面量与真实错误路径） ----

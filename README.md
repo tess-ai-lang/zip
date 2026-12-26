@@ -25,6 +25,20 @@ Zip 压缩/解压库 for Tess language —— Tess L2 插件库（`tess_zip`）�
 - **解压语义**：覆盖同名已存在文件；不设置文件权限位；空目录通过目录条目保留。
 - **UTF-8 文件名**：非 ASCII 名称写入时设置通用标志位 `0x0800`；读取按 UTF-8 解码（非法字节序列替换为 U+FFFD）。
 - **句柄**：缓冲区句柄为原生指针（`Int`），只能传入本库返回的句柄；关闭后句柄控制块保留以支持幂等关闭与 `closed` 错误判定（每次最多占用 64 字节原生内存），数据区在关闭时释放。
+- **内存回收边界**：宿主与构建工具链建议使用 `tessc >= 0.6.16`（该版本修复了 String 的 `+`/`format` 表达式临时值与重赋值中间结果不回收问题）；长循环大对象仍应避免长期持有返回结果。
+
+## 内存与字符串构建（0.1.1）
+
+测试报告 `tailor-server/output/memory-leak-report.md` 指出 tessc 0.6.15 下 String 的 `+` 拼接与 `format(...)` 中间结果不回收且呈 O(n²) 增长（`[UInt8].push` 不泄漏）。tessc 0.6.16 已修复表达临时值与普通函数内 String 重赋值回收，但实测仍有保留边界：`Result<[UInt8]/结构体>` 返回值、按值传入 helper 的数组参数、`[String]` 数组元素，以及含提前返回函数内的 String 重赋值。本插件 0.1.1 完成插件侧低分配改造，公开导出 API 与返回语义保持不变：
+
+- **字节缓冲构建**：`json_escape_bytes` 改为 `append_json_escaped_bytes` 直接向 `[UInt8]` 追加转义 UTF-8 字节；`entries_to_json` 使用 `[UInt8]` 缓冲 + `push_int_dec` + 字节级 JSON 转义，最后一次 `bytes_to_string`；`bytes_to_string` 按 32 码点 chunk 聚合后拼入结果串。
+- **路径规范化**：`normalize_entry_name_into` 基于字节下标扫描并输出到调用方字节缓冲，消除 `[String]` 段数组与提前返回函数内的 String 重赋值；`normalize_entry_name` 仅做一次 `bytes_to_string`。
+- **错误判定**：`is_error_kind` 改为字节前缀比较，不再每次拼接 `kind + ": "`。
+- **借用参数**：纯逻辑/封装层热路径的 `[UInt8]`/`[Int]`/`String` 参数改为只读借用 `&[UInt8]`/`&[Int]`/`&String`，避免按值传给 helper 时被运行期保留。
+- **DEFLATE 编码器**：`head`/`prev` 哈希表以借用传入 `find_match`；匹配结果与长度/距离编码改为打包 `Int`（消除每个 token 的 `[Int]` 临时数组）。
+- **INFLATE 解码器**：新增 `inflate_into(data, limit, out)` 写入调用方缓冲；`build_huffman_into` 把 Huffman 表写入调用方结构；原 `inflate`/`build_huffman` 包装保留供纯逻辑调用。
+- **归档与文件路径**：新增 `read_archive_directory_into`、`read_entry_data_into`、`read_entry_by_name_into`、`parse_directory_into`、`builder_from_bytes_into`、`read_file_into` 等输出参数版本，高层 API 不再经过 `Result<[UInt8]/ZipDirectory/ArchiveBuilder>` 返回值；`fileio::write_file_bytes` 以只读借用的数据为参数并在内部拷贝后写盘。
+- **内存探针结果**（Windows x64，tessc 0.6.16，进程私有提交内存基线约 0.9 MB）：长路径规范化（2000 次、100 段）242.8 MB → 2.86 MB；DEFLATE（100 次、4000 字节输入）34.8 MB → 0.97 MB；INFLATE（100 次、4000 字节输出，`inflate_into`）9.34 MB → 1.43 MB；文件写入（100 次、4200 字节）7.95 MB → 0.96 MB；文件读取入缓冲（100 次、4200 字节）8.34 MB → 1.35 MB；目录解析（100 次）约 1.11 MB；多条目清单 JSON（500 次、100 条目）9.95 MB → 7.20 MB。剩余增长主要与返回给调用方的 String 长度线性相关（API 返回值本身）。
 
 ## 与参考工程的关系
 
@@ -34,7 +48,7 @@ Zip 压缩/解压库 for Tess language —— Tess L2 插件库（`tess_zip`）�
 
 ```text
 .
-├── VERSION                         版本号（0.1.0，与 tess.toml 一致）
+├── VERSION                         版本号（0.1.1，与 tess.toml 一致）
 ├── tess.toml                       根 L2 插件清单
 ├── build.ps1                       打包脚本：产出 dist/tess.zip.<version>.tlb
 ├── README.md                       本文件
@@ -74,7 +88,7 @@ Zip 压缩/解压库 for Tess language —— Tess L2 插件库（`tess_zip`）�
 ## 构建
 
 ```powershell
-# Windows 宿主（默认 Platform=win）：产出 dist/tess.zip.0.1.0.tlb
+# Windows 宿主（默认 Platform=win）：产出 dist/tess.zip.0.1.1.tlb
 powershell -File build.ps1
 
 # POSIX 后端编译校验：在系统临时目录以 posix.tess 覆盖 win.tess 并替换平台字面量后构建
@@ -105,7 +119,7 @@ version = "0.1.0"
 plugin-mode = "static"
 
 [plugins.tess_zip]
-tlb = "libs/tess.zip.0.1.0.tlb"
+tlb = "libs/tess.zip.0.1.1.tlb"
 ```
 
 宿主源码：
@@ -143,7 +157,7 @@ tessc fmt --check src tests examples/src
 ```
 
 - `tessc check` 在根清单引用的 `.tlb` 尚未构建时报告 `E9007`，先执行 `build.ps1`。
-- `tests/zip_logic_test.tess` 直接导入纯逻辑层源码；`tests/zip_backend_test.tess` 导入封装层并经默认 `win.tess` 后端做真实文件测试（产物流入 gitignored 的 `output/`）；冒烟测试经 `tessc run` 加载根清单的 `.tlb`。
+- `tests/zip_logic_test.tess` 直接导入纯逻辑层源码（含大文本/长路径/多条目 JSON 内存回归用例）；`tests/zip_backend_test.tess` 导入封装层并经默认 `win.tess` 后端做真实文件测试（含长名称与大文本归档往返，产物流入 gitignored 的 `output/`）；冒烟测试经 `tessc run` 加载根清单的 `.tlb`。
 
 ## 导出 API 表
 
@@ -154,7 +168,7 @@ tessc fmt --check src tests examples/src
 | 导出 | 签名 | 说明 |
 | --- | --- | --- |
 | `package_name` | `() -> String` | 返回 `"tess.zip"` |
-| `package_version` | `() -> String` | 返回 `"0.1.0"` |
+| `package_version` | `() -> String` | 返回 `"0.1.1"` |
 | `package_platform` | `() -> String` | 返回 `"win-x64"` / `"posix-x64"` |
 
 ### 错误判定

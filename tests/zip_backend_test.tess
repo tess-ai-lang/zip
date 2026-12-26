@@ -12,7 +12,7 @@ import "../src/zip/api.tess" as api;
 const WORK: String = "output/zip_backend_test_work";
 
 fn text_bytes(text: String) -> [UInt8] {
-    return zip::string_to_bytes(text);
+    return zip::string_to_bytes(&text);
 }
 
 fn expect_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
@@ -147,7 +147,8 @@ fn repeat_text(unit: String, count: Int) -> String {
 }
 
 fn write_fixture(file_path: String, content: String) -> Unit {
-    expect_unit(fileio::write_file_with_parents(file_path, text_bytes(content)), file_path);
+    let data = text_bytes(content);
+    expect_unit(fileio::write_file_with_parents(file_path, &data), file_path);
     return;
 }
 
@@ -192,12 +193,12 @@ test "file io roundtrip" {
     expect_unit(fileio::ensure_dir(dir), "ensure dir");
     let file = dir + "/data.bin";
     let payload: [UInt8] = [0, 1, 2, 255, 65, 0, 10];
-    expect_unit(fileio::write_file_bytes(file, payload), "write bytes");
+    expect_unit(fileio::write_file_bytes(file, &payload), "write bytes");
     assert(fileio::path_exists(file), "file exists");
     assert(!fileio::path_is_dir(file), "file is not dir");
     assert(fileio::path_is_dir(dir), "dir is dir");
     let read_back = expect_bytes(fileio::read_file_bytes(file), "read bytes");
-    assert(zip::bytes_equal(read_back, payload), "binary bytes preserved");
+    assert(zip::bytes_equal(&read_back, &payload), "binary bytes preserved");
     let names = expect_names(fileio::list_dir_names(dir), "list dir");
     assert(names.len() >= 1, "dir lists files");
     fileio::remove_file(file);
@@ -215,7 +216,7 @@ test "compress and extract directory roundtrip" {
     write_fixture(src + "/a.txt", "hello world");
     write_fixture(src + "/big.txt", big_text);
     let binary: [UInt8] = [0, 1, 2, 255, 0, 65];
-    expect_unit(fileio::write_file_with_parents(src + "/sub/b.bin", binary), "write binary");
+    expect_unit(fileio::write_file_with_parents(src + "/sub/b.bin", &binary), "write binary");
     write_fixture(src + "/sub/deep/c.txt", "");
     expect_unit(fileio::ensure_dir(src + "/emptydir"), "ensure empty dir");
     let zip_path = base + "/archive.zip";
@@ -237,15 +238,21 @@ test "compress and extract directory roundtrip" {
     let target = base + "/out";
     let extracted = expect_int(api::extract_archive(zip_path, target), "extract archive");
     assert(extracted == 4, "four files extracted");
-    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(target + "/a.txt"), "read a"), text_bytes("hello world")), "a content");
-    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(target + "/big.txt"), "read big"), text_bytes(big_text)), "big content");
-    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(target + "/sub/b.bin"), "read binary"), binary), "binary content");
+    let read_a = expect_bytes(fileio::read_file_bytes(target + "/a.txt"), "read a");
+    let want_a = text_bytes("hello world");
+    assert(zip::bytes_equal(&read_a, &want_a), "a content");
+    let read_big = expect_bytes(fileio::read_file_bytes(target + "/big.txt"), "read big");
+    let want_big = text_bytes(big_text);
+    assert(zip::bytes_equal(&read_big, &want_big), "big content");
+    let read_bin = expect_bytes(fileio::read_file_bytes(target + "/sub/b.bin"), "read binary");
+    assert(zip::bytes_equal(&read_bin, &binary), "binary content");
     assert(expect_bytes(fileio::read_file_bytes(target + "/sub/deep/c.txt"), "read empty").len() == 0, "empty file content");
     assert(fileio::path_is_dir(target + "/emptydir"), "empty dir preserved");
     let single = base + "/single/nested/entry.bin";
     let extracted_size = expect_int(api::extract_entry(zip_path, "sub/b.bin", single), "extract entry");
     assert(extracted_size == 6, "extracted entry size");
-    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(single), "read single"), binary), "single content");
+    let read_single = expect_bytes(fileio::read_file_bytes(single), "read single");
+    assert(zip::bytes_equal(&read_single, &binary), "single content");
     let missing_entry = err_int(api::extract_entry(zip_path, "no-such.txt", single), "extract missing");
     assert(zip::is_not_found(missing_entry), "missing entry not found");
     let dir_entry = err_int(api::extract_entry(zip_path, "sub", single), "extract dir entry");
@@ -254,19 +261,28 @@ test "compress and extract directory roundtrip" {
 
 test "add file bytes and append" {
     let base = WORK + "/append";
+    fileio::remove_file(base + "/one.zip");
+    fileio::remove_file(base + "/two.zip");
+    fileio::remove_file(base + "/three.zip");
+    fileio::remove_file(base + "/four.zip");
     let source_file = base + "/source.txt";
     write_fixture(source_file, "source file content");
     let zip1 = base + "/one.zip";
     expect_unit(api::create_archive(zip1), "create archive");
     assert(expect_int(api::entry_count(zip1), "empty count") == 0, "empty archive");
-    expect_unit(api::add_bytes(zip1, "note.txt", text_bytes("some note text"), true), "add bytes");
+    let note_input = text_bytes("some note text");
+    expect_unit(api::add_bytes(zip1, "note.txt", &note_input, true), "add bytes");
     assert(expect_int(api::entry_count(zip1), "count after add bytes") == 1, "one entry");
     let note_dest = base + "/note_out.txt";
     assert(expect_int(api::extract_entry(zip1, "note.txt", note_dest), "extract note") == 14, "note size");
-    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(note_dest), "read note"), text_bytes("some note text")), "note content");
-    let dup_msg = err_unit(api::add_bytes(zip1, "note.txt", text_bytes("again"), false), "duplicate add");
+    let read_note = expect_bytes(fileio::read_file_bytes(note_dest), "read note");
+    let want_note = text_bytes("some note text");
+    assert(zip::bytes_equal(&read_note, &want_note), "note content");
+    let again_input = text_bytes("again");
+    let dup_msg = err_unit(api::add_bytes(zip1, "note.txt", &again_input, false), "duplicate add");
     assert(zip::is_invalid_argument(dup_msg), "duplicate entry refused");
-    let unsafe_msg = err_unit(api::add_bytes(zip1, "../escape.txt", text_bytes("x"), false), "unsafe add");
+    let x_input = text_bytes("x");
+    let unsafe_msg = err_unit(api::add_bytes(zip1, "../escape.txt", &x_input, false), "unsafe add");
     assert(zip::is_unsafe_path(unsafe_msg), "unsafe entry refused");
     let zip2 = base + "/two.zip";
     expect_unit(api::add_file(zip2, "", source_file, true), "add file default name");
@@ -301,17 +317,19 @@ test "buffer handles and raw algorithms" {
     let base = WORK + "/raw";
     let text = repeat_text("raw deflate deflate deflate ", 30);
     let data = text_bytes(text);
-    let handle_id = expect_int(api::deflate_bytes(data, 6), "deflate bytes");
+    let handle_id = expect_int(api::deflate_bytes(&data, 6), "deflate bytes");
     let clen = expect_int(api::buffer_len(handle_id), "buffer len");
     assert(clen < data.len(), "deflate compresses");
     let compressed = api::buffer_bytes(handle_id);
     assert(compressed.len() == clen, "buffer bytes length");
-    let inflate_handle = expect_int(api::inflate_bytes(compressed), "inflate bytes");
+    let inflate_handle = expect_int(api::inflate_bytes(&compressed), "inflate bytes");
     assert(expect_int(api::buffer_len(inflate_handle), "inflated len") == data.len(), "inflated length");
-    assert(zip::bytes_equal(api::buffer_bytes(inflate_handle), data), "inflated content");
+    let inflated_bytes = api::buffer_bytes(inflate_handle);
+    assert(zip::bytes_equal(&inflated_bytes, &data), "inflated content");
     let out_file = base + "/nested/buffer.bin";
     assert(expect_int(api::buffer_write_file(inflate_handle, out_file), "buffer write file") == data.len(), "buffer write size");
-    assert(zip::bytes_equal(expect_bytes(fileio::read_file_bytes(out_file), "read buffer file"), data), "buffer file content");
+    let read_buffer_file = expect_bytes(fileio::read_file_bytes(out_file), "read buffer file");
+    assert(zip::bytes_equal(&read_buffer_file, &data), "buffer file content");
     api::buffer_close(handle_id);
     let closed_msg = err_int(api::buffer_len(handle_id), "closed len");
     assert(zip::is_closed(closed_msg), "closed handle rejected");
@@ -321,24 +339,26 @@ test "buffer handles and raw algorithms" {
     let zero_msg = err_int(api::buffer_len(0), "zero handle");
     assert(zip::is_closed(zero_msg), "zero handle closed");
     api::buffer_close(inflate_handle);
-    let bad_level = err_int(api::deflate_bytes(data, 10), "level high");
+    let bad_level = err_int(api::deflate_bytes(&data, 10), "level high");
     assert(zip::is_invalid_argument(bad_level), "level 10 rejected");
-    let bad_level2 = err_int(api::deflate_bytes(data, -1), "level low");
+    let bad_level2 = err_int(api::deflate_bytes(&data, -1), "level low");
     assert(zip::is_invalid_argument(bad_level2), "level -1 rejected");
-    let stored_handle = expect_int(api::deflate_bytes(data, 0), "deflate level 0");
+    let stored_handle = expect_int(api::deflate_bytes(&data, 0), "deflate level 0");
     assert(expect_int(api::buffer_len(stored_handle), "stored len") == data.len() + 5, "level 0 stored overhead");
     api::buffer_close(stored_handle);
     let bad_inflate: [UInt8] = [7, 7, 7];
-    let bad_msg = err_int(api::inflate_bytes(bad_inflate), "bad inflate");
+    let bad_msg = err_int(api::inflate_bytes(&bad_inflate), "bad inflate");
     assert(zip::is_corrupt_data(bad_msg), "bad deflate is corrupt data");
-    assert(api::crc32_value(text_bytes("123456789")) == 0xCBF43926, "crc32 export value");
+    let crc_input = text_bytes("123456789");
+    assert(api::crc32_value(&crc_input) == 0xCBF43926, "crc32 export value");
     let archive_file = base + "/entry.zip";
     let empty: [UInt8] = [];
-    let arch = expect_bytes(archive::add_entry(empty, "payload.bin", data, true, 6, false, false), "build archive");
-    expect_unit(fileio::write_file_with_parents(archive_file, arch), "write archive");
+    let arch = expect_bytes(archive::add_entry(&empty, "payload.bin", &data, true, 6, false, false), "build archive");
+    expect_unit(fileio::write_file_with_parents(archive_file, &arch), "write archive");
     let read_handle = expect_int(api::read_entry(archive_file, "payload.bin"), "read entry to buffer");
     assert(expect_int(api::buffer_len(read_handle), "read handle len") == data.len(), "read handle length");
-    assert(zip::bytes_equal(api::buffer_bytes(read_handle), data), "read handle content");
+    let read_handle_bytes = api::buffer_bytes(read_handle);
+    assert(zip::bytes_equal(&read_handle_bytes, &data), "read handle content");
     api::buffer_close(read_handle);
 }
 
@@ -348,16 +368,18 @@ test "unsafe archive entries and symlink handling" {
     let safe_name = "safe/file.txt";
     let evil_name = "../escape.txt";
     let content = text_bytes("safe content");
-    let arch = expect_bytes(archive::add_entry(empty, safe_name, content, false, 6, false, false), "build safe archive");
-    let patched = replace_all_bytes(arch, text_bytes(safe_name), text_bytes(evil_name));
-    assert(zip::bytes_equal(patched, arch) == false, "patched archive differs");
+    let arch = expect_bytes(archive::add_entry(&empty, safe_name, &content, false, 6, false, false), "build safe archive");
+    let safe_bytes = text_bytes(safe_name);
+    let evil_bytes = text_bytes(evil_name);
+    let patched = replace_all_bytes(arch, safe_bytes, evil_bytes);
+    assert(!zip::bytes_equal(&patched, &arch), "patched archive differs");
     let evil_zip = base + "/evil.zip";
-    expect_unit(fileio::write_file_with_parents(evil_zip, patched), "write evil archive");
+    expect_unit(fileio::write_file_with_parents(evil_zip, &patched), "write evil archive");
     let target = base + "/evil_out";
     let unsafe_msg = err_int(api::extract_archive(evil_zip, target), "extract traversal archive");
     assert(zip::is_unsafe_path(unsafe_msg), "path traversal rejected");
     assert(!fileio::path_exists(WORK + "/escape.txt"), "no escaped file written");
-    let link_arch = expect_bytes(archive::add_entry(empty, "link.txt", content, false, 6, false, false), "build symlink archive");
+    let link_arch = expect_bytes(archive::add_entry(&empty, "link.txt", &content, false, 6, false, false), "build symlink archive");
     var sym = link_arch;
     let central = find_bytes(sym, [0x50 as UInt8, 0x4B as UInt8, 0x01 as UInt8, 0x02 as UInt8], 0);
     assert(central >= 0, "central signature found");
@@ -368,7 +390,7 @@ test "unsafe archive entries and symlink handling" {
     sym[central + 40] = 0xFF;
     sym[central + 41] = 0xA1;
     let link_zip = base + "/link.zip";
-    expect_unit(fileio::write_file_with_parents(link_zip, sym), "write symlink archive");
+    expect_unit(fileio::write_file_with_parents(link_zip, &sym), "write symlink archive");
     let link_out = base + "/link_out";
     let extracted = expect_int(api::extract_archive(link_zip, link_out), "extract symlink archive");
     assert(extracted == 0, "symlink entry ignored");
@@ -377,6 +399,26 @@ test "unsafe archive entries and symlink handling" {
     assert(zip::is_unsafe_path(read_link), "symlink entry read refused");
     let fmt_sig: Int = zip::SIGNATURE_CENTRAL;
     assert(fmt_sig == 0x02014B50, "central signature constant");
-    let dummy = fmt::find_eocd(arch);
+    let dummy = fmt::find_eocd(&arch);
     assert(dummy >= 0, "eocd found in built archive");
+}
+
+test "long names and large text roundtrip" {
+    let base = WORK + "/large";
+    expect_unit(fileio::ensure_dir(base), "ensure large base");
+    let zip_path = base + "/large.zip";
+    fileio::remove_file(zip_path);
+    let long_name = repeat_text("segment/", 30) + "payload.txt";
+    let big_text = repeat_text("long payload segment ", 400);
+    let big_bytes = text_bytes(big_text);
+    expect_unit(api::add_bytes(zip_path, long_name, &big_bytes, true), "add long entry");
+    assert(expect_bool(api::entry_exists(zip_path, long_name), "long entry exists"), "long entry exists");
+    assert(expect_int(api::entry_size(zip_path, long_name), "long entry size") == big_bytes.len(), "long entry size");
+    let listing = expect_text(api::list_entries(zip_path), "long listing");
+    assert(listing.contains("segment/payload.txt"), "listing contains long name");
+    let dest = base + "/out/payload.txt";
+    let extracted = expect_int(api::extract_entry(zip_path, long_name, dest), "extract long entry");
+    assert(extracted == big_bytes.len(), "long extracted size");
+    let read_back = expect_bytes(fileio::read_file_bytes(dest), "read long extracted");
+    assert(zip::bytes_equal(&read_back, &big_bytes), "long content matches");
 }

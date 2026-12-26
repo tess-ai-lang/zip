@@ -40,7 +40,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.0";
+    return "0.1.1";
 }
 
 /// 组件包目标平台（本文件内直接维护；POSIX 构建时为 posix-x64）。
@@ -146,7 +146,7 @@ pub fn zip_add_bytes(archive_path: &String, entry_name: &String, data: &[UInt8],
     let archive = plugin_copy_text(archive_path);
     let name = plugin_copy_text(entry_name);
     let content = plugin_copy_bytes(data);
-    return api::add_bytes(archive, name, content, compress);
+    return api::add_bytes(archive, name, &content, compress);
 }
 
 /// 将目录递归追加到归档（归档不存在时自动创建）；prefix 为可选条目名前缀；返回新增文件数。
@@ -259,17 +259,17 @@ pub fn zip_buffer_close(buffer_handle: Int) -> Unit {
 /// 对字节数组执行原始 DEFLATE 压缩（level 0..9，0=STORED），返回缓冲区句柄。
 pub fn zip_deflate_bytes(data: &[UInt8], level: Int) -> Result<Int, Error> {
     let input = plugin_copy_bytes(data);
-    return api::deflate_bytes(input, level);
+    return api::deflate_bytes(&input, level);
 }
 
 /// 对原始 DEFLATE 数据解压，返回缓冲区句柄。
 pub fn zip_inflate_bytes(data: &[UInt8]) -> Result<Int, Error> {
     let input = plugin_copy_bytes(data);
-    return api::inflate_bytes(input);
+    return api::inflate_bytes(&input);
 }
 
 /// 计算字节数组的 CRC-32。
 pub fn zip_crc32(data: &[UInt8]) -> Int {
     let input = plugin_copy_bytes(data);
-    return api::crc32_value(input);
+    return api::crc32_value(&input);
 }
